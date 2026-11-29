@@ -1,0 +1,53 @@
+name: asc-certs
+
+# Lists the team's certificates, or revokes the development certificates the `appstore` runs left behind
+# (tools/asc_certs.py, #134). prune without apply only prints what it would revoke.
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: list or prune
+        type: choice
+        options: [list, prune]
+        default: list
+      apply:
+        description: prune revokes (false = dry run)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: asc-certs
+  cancel-in-progress: false
+
+jobs:
+  certs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+
+      - name: App Store Connect API key
+        env:
+          ASC_API_KEY_BASE64: ${{ secrets.ASC_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/asc"
+          echo "$ASC_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
+
+      - name: Certificates
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          COMMAND: ${{ inputs.command }}
+          APPLY: ${{ inputs.command == 'prune' && inputs.apply && '--apply' || '' }}
+        run: |
+          python3 asc_certs.py --key-id "$ASC_KEY_ID" --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" \
+            --issuer "$ASC_ISSUER_ID" "$COMMAND" $APPLY

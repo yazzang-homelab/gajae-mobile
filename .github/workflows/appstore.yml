@@ -5,6 +5,7 @@ name: appstore
 # upload=false: archive + export only, to prove signing. upload=true: also send the build to App Store
 # Connect, which needs the app record for dev.gajae.gjcmobile to exist (created once in the ASC web UI).
 # Pushing to the `appstore` branch runs the export-only path (workflow_dispatch needs the file on the default branch).
+# The last step revokes the development certificate the archive created on this fresh runner (#134).
 on:
   push:
     branches: [appstore]
@@ -102,3 +103,18 @@ jobs:
           name: appstore-logs
           path: ${{ runner.temp }}/*.log
           retention-days: 7
+
+      # The fresh runner made xcodebuild create an Apple Development certificate for the archive; left on the
+      # account, those pile up until Apple's limit fails the next archive (#134). The export and upload use
+      # distribution signing, so the uploaded build does not depend on it.
+      - name: Revoke this run's development certificate
+        if: always()
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/venv/bin/python" asc_certs.py --key-id "$ASC_KEY_ID" \
+            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" revoke-keychain

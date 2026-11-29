@@ -16,6 +16,11 @@ on:
         type: boolean
         default: false
 
+# One signing job at a time across appstore and asc-certs: a revocation never runs during another run's archive.
+concurrency:
+  group: asc-signing
+  cancel-in-progress: false
+
 jobs:
   archive:
     runs-on: macos-15
@@ -41,6 +46,19 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/asc"
           echo "$ASC_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
+
+      # The development certificates already on the account, so the last step can tell the one this run creates.
+      - name: Development certificates before the archive
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/venv/bin/python" asc_certs.py --key-id "$ASC_KEY_ID" \
+            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" \
+            snapshot --out "$RUNNER_TEMP/certs-before.json"
 
       - name: Generate Xcode project
         working-directory: ios
@@ -105,8 +123,9 @@ jobs:
           retention-days: 7
 
       # The fresh runner made xcodebuild create an Apple Development certificate for the archive; left on the
-      # account, those pile up until Apple's limit fails the next archive (#134). The export and upload use
-      # distribution signing, so the uploaded build does not depend on it.
+      # account, those pile up until Apple's limit fails the next archive (#134). Only a certificate created
+      # after the snapshot whose content is in this keychain is this run's. The export and upload use
+      # distribution signing, so the uploaded build does not depend on it. Without a snapshot the archive never ran.
       - name: Revoke this run's development certificate
         if: always()
         working-directory: tools
@@ -114,7 +133,7 @@ jobs:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          [ -f "$RUNNER_TEMP/certs-before.json" ] || { echo "no snapshot: the archive did not run"; exit 0; }
           "$RUNNER_TEMP/venv/bin/python" asc_certs.py --key-id "$ASC_KEY_ID" \
-            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" revoke-keychain
+            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" \
+            revoke-new --since "$RUNNER_TEMP/certs-before.json"

@@ -256,10 +256,11 @@ const CHANNEL_RETRY_MS = 1000;
 /** Wait between looks at whether the host a phone turn was cut from has gone idle (see `#watchCutTurn`). */
 const CUT_TURN_CHECK_MS = 3000;
 
-/** The file the ACP command runs: its first word, found on PATH as the spawn finds it. */
+/** The file the ACP command runs: its first word, found on PATH or from the spawn's cwd as the spawn finds it. */
 function launcherFile(acp: AcpSpawnOptions): string {
 	const command = acp.command[0] ?? "";
-	return Bun.which(command, { PATH: acp.env?.PATH ?? process.env.PATH ?? "" }) ?? command;
+	const cwd = acp.cwd ?? process.cwd();
+	return Bun.which(command, { PATH: acp.env?.PATH ?? process.env.PATH ?? "", cwd }) ?? path.resolve(cwd, command);
 }
 
 /**

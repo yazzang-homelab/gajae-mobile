@@ -1628,11 +1628,23 @@ describe("sessions over the bridge", () => {
 	test("gjc replacing its own launcher (self-update, no SIGHUP) restarts ACP once the running turn is done (#132)", async () => {
 		// The launcher stands in for the `gjc` binary; installing renames a new file over it as gjc's self-update does.
 		const launcher = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gjcm-launcher-")), "gjc");
-		const install = (build: string) => {
-			fs.writeFileSync(`${launcher}.new`, `#!/bin/sh\n# build ${build}\nexec '${FAKE_AGENT[0]}' "$@"\n`, { mode: 0o755 });
+		// Each build has its own length, so the change shows even if the file system reuses an inode within one mtime tick.
+		const install = (build: number) => {
+			fs.writeFileSync(`${launcher}.new`, `#!/bin/sh\n# build ${"x".repeat(build)}\nexec '${FAKE_AGENT[0]}' "$@"\n`, { mode: 0o755 });
 			fs.renameSync(`${launcher}.new`, launcher);
 		};
-		install("1");
+		const exited = async (pid: string) => {
+			for (let i = 0; i < 100; i++) {
+				try {
+					process.kill(Number(pid), 0);
+				} catch {
+					return true;
+				}
+				await Bun.sleep(30);
+			}
+			return false;
+		};
+		install(1);
 		const bridge = await startTestBridge([launcher, FAKE_AGENT[1]!]);
 		running.push(bridge);
 		const { client } = await bridge.pairedClient();
@@ -1643,18 +1655,19 @@ describe("sessions over the bridge", () => {
 		const sid = (await client.request("session.new", {})).sessionId;
 		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "run a tool" }] });
 		const perm = await client.waitFor(e => e.ev === "permission.request");
-		install("2");
+		install(2);
 		// Mid-turn with a permission prompt open: the old process keeps serving it.
 		expect(await version()).toBe(first);
 		await client.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" });
 		expect((await client.waitFor(turnEnd(sid))).p.update.stopReason).toBe("end_turn");
-		await Bun.sleep(200);
+		// The end of the turn itself retires the old process, before any further request reaches agent().
+		expect(await exited(first)).toBe(true);
 		const second = await version();
 		expect(second).not.toBe(first);
 		expect((await client.request("session.open", { sessionId: sid })).sessionId).toBe(sid);
 
 		// Idle: the next request already runs the new build. A launcher that is gone keeps the running process.
-		install("3");
+		install(3);
 		const third = await version();
 		expect(third).not.toBe(second);
 		fs.rmSync(launcher);

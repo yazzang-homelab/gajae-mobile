@@ -256,6 +256,25 @@ const CHANNEL_RETRY_MS = 1000;
 /** Wait between looks at whether the host a phone turn was cut from has gone idle (see `#watchCutTurn`). */
 const CUT_TURN_CHECK_MS = 3000;
 
+/** The file the ACP command runs: its first word, found on PATH as the spawn finds it. */
+function launcherFile(acp: AcpSpawnOptions): string {
+	const command = acp.command[0] ?? "";
+	return Bun.which(command, { PATH: acp.env?.PATH ?? process.env.PATH ?? "" }) ?? command;
+}
+
+/**
+ * The identity of that file. gjc's self-update renames a new build over the same path, which changes it (#132);
+ * `undefined` while the file is missing (mid-replacement or removed).
+ */
+function fileStamp(file: string): string | undefined {
+	try {
+		const stat = fs.statSync(file);
+		return `${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeMs}`;
+	} catch {
+		return undefined;
+	}
+}
+
 /** `permission.requests.list` result (`{sessionId, enabled, requests:[{id, sessionId, expiresAt, options, toolCall}]}`). */
 function channelRequests(result: unknown): { enabled: boolean; requests: ChannelRequest[] } {
 	const { enabled, requests } = (result ?? {}) as { enabled?: unknown; requests?: unknown };
@@ -347,6 +366,8 @@ export class SessionHub {
 	readonly #tmux?: TmuxLauncher;
 	readonly #sdkCli?: SdkCli;
 	#acp?: AcpProcess;
+	/** The launcher file `#acp` was started from and its identity then (see `#recycleIfLauncherChanged`). */
+	#launcher?: { file: string; stamp: string | undefined };
 	#starting?: Promise<AcpProcess>;
 	#agentInfo: unknown;
 	#sessions = new Map<string, SessionState>();
@@ -381,6 +402,7 @@ export class SessionHub {
 	// ── ACP process lifecycle ────────────────────────────────────────────────
 
 	async agent(): Promise<AcpProcess> {
+		if (this.#acp && !this.#acp.closed) this.#recycleIfLauncherChanged();
 		if (this.#acp && !this.#acp.closed) return this.#acp;
 		this.#starting ??= this.#start().finally(() => {
 			this.#starting = undefined;
@@ -390,6 +412,8 @@ export class SessionHub {
 
 	async #start(): Promise<AcpProcess> {
 		if (this.#restartDelayMs > 0) await Bun.sleep(this.#restartDelayMs);
+		const file = launcherFile(this.#options.acp);
+		const launcher = { file, stamp: fileStamp(file) };
 		const acp = new AcpProcess(this.#options.acp, {
 			onNotification: (method, params) => this.#onNotification(method, params),
 			onRequest: (method, params) => this.#onRequest(method, params),
@@ -407,6 +431,7 @@ export class SessionHub {
 			});
 			this.#agentInfo = init.agentInfo;
 			this.#acp = acp;
+			this.#launcher = launcher;
 			this.#restartDelayMs = 0;
 			queueMicrotask(() => this.#maybeRecycle());
 			queueMicrotask(() => void this.#reattach());
@@ -500,6 +525,20 @@ export class SessionHub {
 	recycleWhenIdle(): void {
 		this.#recyclePending = true;
 		this.#maybeRecycle();
+	}
+
+	/**
+	 * gjc updated itself under the running ACP process: its self-update replaces the launcher file and sends no SIGHUP.
+	 * An ACP process of the old build then fights the new build's SDK broker, and every session.open fails ~35s in
+	 * (#132). Restart it the way SIGHUP does. A missing file is mid-replacement or gone: spawning it would only fail.
+	 */
+	#recycleIfLauncherChanged(): void {
+		const launcher = this.#launcher;
+		if (!launcher || this.#recyclePending) return;
+		const stamp = fileStamp(launcher.file);
+		if (stamp === undefined || stamp === launcher.stamp) return;
+		this.#options.log?.(`gjc changed on disk (${launcher.file}): restarting gjc ACP once idle`);
+		this.recycleWhenIdle();
 	}
 
 	get recyclePending(): boolean {

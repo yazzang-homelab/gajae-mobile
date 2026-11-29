@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { BridgeClient, BridgeClientError, fetchOfferWithCode } from "../src/client";
 import { CPaceInitiator } from "../src/cpace";
@@ -10,7 +11,7 @@ import { AGENT_EXIT, foldBtwExchanges, PERMISSION_MODE_UPDATE, TURN_END, support
 import { parseOfferUrl, offerUrl } from "../src/offer";
 import { rpcFailureLine } from "../src/server";
 import { CHUNK_BYTES } from "../src/uploads";
-import { startTestBridge } from "./helpers";
+import { FAKE_AGENT, startTestBridge } from "./helpers";
 
 const running: Array<Awaited<ReturnType<typeof startTestBridge>>> = [];
 afterEach(async () => {
@@ -1622,6 +1623,42 @@ describe("sessions over the bridge", () => {
 		bridge.hangup();
 		await Bun.sleep(200);
 		expect((await client.request("host.info", {})).agentInfo.version).not.toBe(after);
+	});
+
+	test("gjc replacing its own launcher (self-update, no SIGHUP) restarts ACP once the running turn is done (#132)", async () => {
+		// The launcher stands in for the `gjc` binary; installing renames a new file over it as gjc's self-update does.
+		const launcher = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "gjcm-launcher-")), "gjc");
+		const install = (build: string) => {
+			fs.writeFileSync(`${launcher}.new`, `#!/bin/sh\n# build ${build}\nexec '${FAKE_AGENT[0]}' "$@"\n`, { mode: 0o755 });
+			fs.renameSync(`${launcher}.new`, launcher);
+		};
+		install("1");
+		const bridge = await startTestBridge([launcher, FAKE_AGENT[1]!]);
+		running.push(bridge);
+		const { client } = await bridge.pairedClient();
+		const version = async () => (await client.request("host.info", {})).agentInfo.version;
+		const first = await version();
+		expect(await version()).toBe(first);
+
+		const sid = (await client.request("session.new", {})).sessionId;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "run a tool" }] });
+		const perm = await client.waitFor(e => e.ev === "permission.request");
+		install("2");
+		// Mid-turn with a permission prompt open: the old process keeps serving it.
+		expect(await version()).toBe(first);
+		await client.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" });
+		expect((await client.waitFor(turnEnd(sid))).p.update.stopReason).toBe("end_turn");
+		await Bun.sleep(200);
+		const second = await version();
+		expect(second).not.toBe(first);
+		expect((await client.request("session.open", { sessionId: sid })).sessionId).toBe(sid);
+
+		// Idle: the next request already runs the new build. A launcher that is gone keeps the running process.
+		install("3");
+		const third = await version();
+		expect(third).not.toBe(second);
+		fs.rmSync(launcher);
+		expect(await version()).toBe(third);
 	});
 
 	test("gjc SDK query/control pass through an allowlist with typed failures", async () => {

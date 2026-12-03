@@ -28,6 +28,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import dev.gajae.gjcmobile.core.tr
 
 /** A message with photos the phone holds until the running turn ends (gjc's `turn.steer` takes text only). */
 data class HeldPhotoMessage(val text: String, val attachments: List<PendingAttachment>)
@@ -100,7 +101,7 @@ class ChatModel(
     var errorMessage by mutableStateOf<String?>(null)
     var isVisible = false
 
-    val title: String get() = transcriptTitle ?: initialTitle ?: "새 세션"
+    val title: String get() = transcriptTitle ?: initialTitle ?: tr("새 세션", "New session", "新会话")
     val connected: Boolean get() = connection.connectedClient != null
     val hasQueuedSteer: Boolean get() = queued.any { !it.followUp }
     val canSend: Boolean
@@ -163,7 +164,7 @@ class ChatModel(
             SentPrompt.Settled.GIVE_BACK -> {
                 promptInTurn = null
                 restore(sent.message)
-                transcript.appendNotice("멈춘 메시지는 모델에 닿지 않아 입력창으로 돌려놓았습니다.")
+                transcript.appendNotice(tr("멈춘 메시지는 모델에 닿지 않아 입력창으로 돌려놓았습니다.", "The stopped message never reached the model, so it is back in the input box.", "已停止的消息未送达模型，已放回输入框。"))
             }
         }
     }
@@ -282,7 +283,7 @@ class ChatModel(
             // Keeps what came back to the composer meanwhile (a stopped message) or was typed since.
             if (draft.trim() == text) draft = ""
             sentQueue = sentQueue + QueuedMessage(text, followUp, System.currentTimeMillis())
-            transcript.appendNotice(if (followUp) "턴이 끝나면 보낼 메시지를 대기열에 넣었습니다." else "진행 중인 턴에 지시를 끼워 넣었습니다.")
+            transcript.appendNotice(if (followUp) tr("턴이 끝나면 보낼 메시지를 대기열에 넣었습니다.", "Queued the message to send when the turn ends.", "已将消息加入队列，回合结束后发送。") else tr("진행 중인 턴에 지시를 끼워 넣었습니다.", "Added the instruction to the running turn.", "已将指令插入正在进行的回合。"))
             publish()
         } catch (e: Exception) {
             show(e)
@@ -295,7 +296,7 @@ class ChatModel(
         val client = connection.connectedClient ?: return
         if (!running) return
         if (heldPhotoMessage != null) {
-            errorMessage = "턴이 끝나면 보낼 사진 메시지가 이미 있습니다. 그 메시지가 나간 뒤 다시 보내세요."
+            errorMessage = tr("턴이 끝나면 보낼 사진 메시지가 이미 있습니다. 그 메시지가 나간 뒤 다시 보내세요.", "A photo message is already waiting for the turn to end. Send again after it goes out.", "已有一条带照片的消息等待回合结束后发送。请在它发出后再发送。")
             return
         }
         val message = HeldPhotoMessage(draft.trim(), attachments)
@@ -306,7 +307,7 @@ class ChatModel(
         try {
             prompt(message, client)
             clearSent(message)
-            transcript.appendNotice("사진 메시지를 진행 중인 턴에 넣었습니다. 턴의 다음 단계나 턴이 끝난 뒤 전달됩니다.")
+            transcript.appendNotice(tr("사진 메시지를 진행 중인 턴에 넣었습니다. 턴의 다음 단계나 턴이 끝난 뒤 전달됩니다.", "Added the photo message to the running turn. It is delivered at the turn's next step or after the turn ends.", "已将带照片的消息加入正在进行的回合，将在回合的下一步或回合结束后送达。"))
             publish()
         } catch (e: BridgeException.Remote) {
             if (e.code == -32003) hold(message) else show(e)
@@ -318,7 +319,7 @@ class ChatModel(
     private fun hold(message: HeldPhotoMessage) {
         heldPhotoMessage = message
         clearSent(message)
-        transcript.appendNotice("사진이 있는 메시지는 이 폰이 들고 있다가 턴이 끝나면 보냅니다. 앱을 닫으면 보내지 않습니다.")
+        transcript.appendNotice(tr("사진이 있는 메시지는 이 폰이 들고 있다가 턴이 끝나면 보냅니다. 앱을 닫으면 보내지 않습니다.", "This phone holds the message with photos and sends it when the turn ends. Closing the app drops it.", "带照片的消息由这台手机暂存，回合结束后发送。关闭应用则不会发送。"))
         publish()
         // The turn may have ended while the message was on its way.
         sendHeldPhotoMessageIfIdle()
@@ -394,12 +395,12 @@ class ChatModel(
         try {
             reopening(client) { client.interrupt(sessionId) }
             dropSteers()
-            transcript.appendNotice("진행 중인 턴을 중단하고 대기 중인 지시를 바로 보냈습니다.")
+            transcript.appendNotice(tr("진행 중인 턴을 중단하고 대기 중인 지시를 바로 보냈습니다.", "Stopped the running turn and sent the waiting instructions now.", "已中断正在进行的回合，并立即发送等待中的指令。"))
             publish()
         } catch (e: BridgeException.Remote) {
             if (e.code == -32005) {
                 dropSteers()
-                transcript.appendNotice("대기 중인 지시는 이미 모델에 전달됐습니다.")
+                transcript.appendNotice(tr("대기 중인 지시는 이미 모델에 전달됐습니다.", "The waiting instructions already reached the model.", "等待中的指令已送达模型。"))
                 publish()
             } else if (e.code == -32004 && e.reason == "host_turn") {
                 // Not a failure: the turn keeps running and the waiting steers reach it at its next step.
@@ -444,7 +445,7 @@ class ChatModel(
         if (held != null) {
             if (stopped) {
                 restore(held)
-                transcript.appendNotice("턴을 멈춰서 보내려던 사진 메시지를 입력창으로 돌려놓았습니다.")
+                transcript.appendNotice(tr("턴을 멈춰서 보내려던 사진 메시지를 입력창으로 돌려놓았습니다.", "The turn was stopped, so the photo message is back in the input box.", "回合已停止，待发送的照片消息已放回输入框。"))
             } else if (heldPhotoMessage == null) {
                 // Not stopped: the held message still goes out once the turn ends.
                 heldPhotoMessage = held
@@ -487,7 +488,7 @@ class ChatModel(
                 client.sdkControl(sessionId, "service_tier.set", buildJsonObject { put("tier", if (on) "priority" else "none") })
             }
             fastMode = on
-            transcript.appendNotice(if (on) "우선 처리 티어를 켰습니다." else "우선 처리 티어를 껐습니다.")
+            transcript.appendNotice(if (on) tr("우선 처리 티어를 켰습니다.", "Priority tier on.", "已开启优先处理层级。") else tr("우선 처리 티어를 껐습니다.", "Priority tier off.", "已关闭优先处理层级。"))
             publish()
         } catch (e: Exception) {
             show(e)
@@ -505,7 +506,7 @@ class ChatModel(
         try {
             // The bridge's x_gjcm_permission_mode update moves the menu label, here and on other phones.
             reopening(client) { client.setPermissionMode(sessionId, mode) }
-            transcript.appendNotice("권한모드를 '${mode.label}'(으)로 바꿨습니다.")
+            transcript.appendNotice(tr("권한모드를 '${mode.label}'(으)로 바꿨습니다.", "Permission mode set to '${mode.label}'.", "权限模式已设为“${mode.label}”。"))
             publish()
         } catch (e: Exception) {
             show(e)

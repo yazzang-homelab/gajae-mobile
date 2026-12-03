@@ -46,6 +46,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import dev.gajae.gjcmobile.core.BtwConversation
+import dev.gajae.gjcmobile.core.tr
 
 private val BubbleShape = RoundedCornerShape(22.dp)
 
@@ -85,14 +86,14 @@ fun BtwBubble(chat: ChatModel, conversation: BtwConversation) {
 private fun Header(chat: ChatModel, conversation: BtwConversation) {
     Row(Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
         Column(Modifier.weight(1f)) {
-            Text("/btw 사이드 대화", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Palette.cream)
-            Text("본 대화를 참고하지만 기록에는 남지 않습니다", style = MaterialTheme.typography.labelSmall, color = Palette.muted)
+            Text(tr("/btw 사이드 대화", "/btw side conversation", "/btw 旁路对话"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Palette.cream)
+            Text(tr("본 대화를 참고하지만 기록에는 남지 않습니다", "Uses the main conversation but is not saved to it", "参考主对话，但不会保存到其中"), style = MaterialTheme.typography.labelSmall, color = Palette.muted)
         }
         OutlinedButton(
             onClick = { chat.launchForkBtw() },
             enabled = conversation.hasAnswer && !conversation.isPending && !chat.sending,
-        ) { Text(if (chat.sending) "포크 중…" else "포크", color = Palette.strawGold) }
-        IconButton(onClick = { chat.closeBtw() }) { Icon(Icons.Filled.Close, contentDescription = "사이드 대화 닫기", tint = Palette.muted) }
+        ) { Text(if (chat.sending) tr("포크 중…", "Forking…", "正在分叉…") else tr("포크", "Fork", "分叉"), color = Palette.strawGold) }
+        IconButton(onClick = { chat.closeBtw() }) { Icon(Icons.Filled.Close, contentDescription = tr("사이드 대화 닫기", "Close side conversation", "关闭旁路对话"), tint = Palette.muted) }
     }
 }
 
@@ -109,7 +110,7 @@ private fun Exchanges(conversation: BtwConversation, modifier: Modifier) {
         verticalArrangement = Arrangement.spacedBy(12.dp),
     ) {
         if (conversation.exchanges.isEmpty()) item {
-            Text("진행 중인 작업을 멈추지 않고 잠깐 물어볼 수 있습니다.", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+            Text(tr("진행 중인 작업을 멈추지 않고 잠깐 물어볼 수 있습니다.", "Ask a quick question without stopping the running work.", "无需停止正在进行的工作，即可快速提问。"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
         }
         items(conversation.exchanges, key = { it.id }) { exchange ->
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -125,7 +126,7 @@ private fun Exchanges(conversation: BtwConversation, modifier: Modifier) {
                     exchange.error != null -> Text(exchange.error, style = MaterialTheme.typography.labelMedium, color = Palette.gajaeRed)
                     else -> Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Palette.strawGold)
-                        Text("답변 중", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+                        Text(tr("답변 중", "Answering", "正在回答"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
                     }
                 }
             }
@@ -142,7 +143,7 @@ private fun Input(chat: ChatModel, conversation: BtwConversation) {
         OutlinedTextField(
             value = chat.btwDraft,
             onValueChange = { chat.btwDraft = it },
-            placeholder = { Text(if (conversation.exchanges.isEmpty()) "잠깐 물어볼 것" else "이어서 묻기", color = Palette.muted) },
+            placeholder = { Text(if (conversation.exchanges.isEmpty()) tr("잠깐 물어볼 것", "Quick question", "快速提问") else tr("이어서 묻기", "Ask a follow-up", "继续追问"), color = Palette.muted) },
             maxLines = 4,
             modifier = Modifier.weight(1f).focusRequester(focus).testTag("btw-input"),
             colors = OutlinedTextFieldDefaults.colors(
@@ -151,7 +152,7 @@ private fun Input(chat: ChatModel, conversation: BtwConversation) {
             ),
         )
         IconButton(onClick = { chat.launchAskBtw() }, enabled = canAsk) {
-            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "사이드 질문 보내기", tint = if (canAsk) Palette.strawGold else Palette.muted)
+            Icon(Icons.AutoMirrored.Filled.Send, contentDescription = tr("사이드 질문 보내기", "Send side question", "发送旁路问题"), tint = if (canAsk) Palette.strawGold else Palette.muted)
         }
     }
 }

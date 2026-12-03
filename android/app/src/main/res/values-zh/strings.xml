@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Gajae Code</string>
+    <string name="widget_label">Gajae Code 状态</string>
+    <string name="widget_description">待回答的问题、待批准的请求和运行中的会话。每 15 分钟检查一次。</string>
+</resources>

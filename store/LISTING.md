@@ -1,6 +1,6 @@
 # 스토어 등록 정보 (1.0.0)
 
-App Store Connect와 Play Console에 그대로 붙여 넣는 값입니다. 앱 UI는 한국어 전용이므로 기본 언어는 한국어로 두고, 영어·중국어 설명에는 그 사실을 밝힙니다.
+App Store Connect와 Play Console에 그대로 붙여 넣는 값입니다. 앱 UI는 Android가 한국어·영어·중국어(간체)이고 iOS는 한국어 전용입니다. 기본 언어는 한국어로 두고, 영어·중국어 설명에는 iOS가 한국어 전용임을 밝힙니다.
 
 ## 공통
 
@@ -71,13 +71,13 @@ Connect to your computer
 1. Install Bun and Gajae Code (gjc) on your computer.
 2. In a terminal, run bunx gjcm-bridge serve to start the bridge.
 3. In another terminal, run bunx gjcm-bridge pair. It prints a QR code and a gjcm:// link.
-4. On the app's first screen, tap the QR scan button and scan the code. No camera? Paste the link and tap "연결" (Connect).
+4. On the app's first screen, tap the QR scan button and scan the code. No camera? Paste the link and tap Connect ("연결" in the iOS app).
 
 The code works once, for 10 minutes. If it expires, run pair again. Phone and computer must be on the same network. To also use it away from home, turn on Tailscale on both before you run pair; if you have already paired, run pair again and scan the new code. If you lose your phone, run bunx gjcm-bridge revoke <device name> on the computer to cut it off right away.
 
-No computer? Tap "컴퓨터 없이 데모로 체험" (try the demo) on the first screen to connect to a scripted demo host.
+No computer? Tap "Try the demo without a computer" ("컴퓨터 없이 데모로 체험" in the iOS app) on the first screen to connect to a scripted demo host.
 
-The app interface is in Korean.
+The Android app is in English, Korean and Simplified Chinese and follows the phone's language; the iOS app is in Korean.
 Source code: https://github.com/yazzang-homelab/gajae-mobile (AGPL-3.0)
 ```
 
@@ -103,13 +103,13 @@ Gajae Code mobile 是 Gajae Code（gjc）的伴侣应用。Gajae Code 是运行�
 1. 在电脑上安装 Bun 和 Gajae Code（gjc）。
 2. 在终端运行 bunx gjcm-bridge serve 启动桥接器。
 3. 在另一个终端运行 bunx gjcm-bridge pair，会显示二维码和 gjcm:// 链接。
-4. 在应用首页点击扫码按钮并扫码。无法使用相机时，粘贴链接后点击"연결"（连接）。
+4. 在应用首页点击扫码按钮并扫码。无法使用相机时，粘贴链接后点击“连接”（iOS 应用中为“연결”）。
 
 二维码 10 分钟内有效，只能使用一次，过期后请重新运行 pair。手机和电脑需要在同一网络。如需在外使用，请先在两台设备上开启 Tailscale，再运行 pair；如果已经配对，请重新运行 pair 并再次扫码。手机丢失时，可在电脑上运行 bunx gjcm-bridge revoke <设备名> 立即断开。
 
-没有电脑？在首页点击"컴퓨터 없이 데모로 체험"（试用演示），连接只返回脚本化回复的演示主机。
+没有电脑？在首页点击“无需电脑，试用演示”（iOS 应用中为“컴퓨터 없이 데모로 체험”），连接只返回脚本化回复的演示主机。
 
-应用界面为韩文。
+Android 应用界面支持简体中文、英文和韩文，默认跟随手机语言；iOS 应用界面为韩文。
 源代码：https://github.com/yazzang-homelab/gajae-mobile（AGPL-3.0）
 ```
 
@@ -117,8 +117,8 @@ Gajae Code mobile 是 Gajae Code（gjc）的伴侣应用。Gajae Code 是运行�
 
 ```
 This app is a remote control for a coding agent that runs on the user's own computer; it has no accounts and no login.
-To review without a computer, tap "컴퓨터 없이 데모로 체험" (Try the demo without a computer) on the first screen. It pairs with our public demo host, which returns scripted replies and executes nothing.
-Suggested flow: send any message (e.g. "Run the test suite and fix any failures"); the demo asks for approval to run a command; tap "Allow once" or "Reject". Add the "가재코드 상태" widget from the Home Screen to see sessions waiting for an answer; tapping it opens that session.
+To review without a computer, tap "컴퓨터 없이 데모로 체험" on the first screen (iOS and Korean Android; on Android in any language other than Korean or Chinese it reads "Try the demo without a computer"). It pairs with our public demo host, which returns scripted replies and executes nothing.
+Suggested flow: send any message (e.g. "Run the test suite and fix any failures"); the demo asks for approval to run a command; tap "Allow once" or "Reject". Add the "가재코드 상태" widget ("Gajae Code status" on Android in English) from the Home Screen to see sessions waiting for an answer; tapping it opens that session.
 The app uses only standard cryptography (X25519, AES-GCM) to protect the user's own data in transit (ITSAppUsesNonExemptEncryption = NO).
 ```
 

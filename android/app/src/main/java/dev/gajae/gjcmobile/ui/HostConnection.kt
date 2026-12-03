@@ -25,6 +25,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.time.Instant
+import dev.gajae.gjcmobile.core.tr
 
 /**
  * Live link to one paired host's bridge. Reconnects with backoff and re-opens visible chats with
@@ -204,7 +205,7 @@ class HostConnection(
 
     private fun sessionLabel(sessionId: String): String {
         chats[sessionId]?.let { return it.title }
-        val summary = sessions.firstOrNull { it.sessionId == sessionId } ?: return "세션"
+        val summary = sessions.firstOrNull { it.sessionId == sessionId } ?: return tr("세션", "Session", "会话")
         return summary.title?.takeIf { it.isNotEmpty() } ?: summary.cwd.substringAfterLast('/')
     }
 
@@ -301,7 +302,7 @@ class HostConnection(
     suspend fun fork(sessionId: String, title: String?): ChatModel {
         val client = connectedClient ?: throw BridgeException.Disconnected()
         val snapshot = client.forkSession(sessionId)
-        val chat = ChatModel(snapshot.sessionId, snapshot.cwd, title?.let { "$it (포크)" }, this, scope)
+        val chat = ChatModel(snapshot.sessionId, snapshot.cwd, title?.let { tr("$it (포크)", "$it (fork)", "$it（分叉）") }, this, scope)
         chat.apply(snapshot)
         chats[snapshot.sessionId] = chat
         sessions = listOf(SessionSummary(snapshot.sessionId, snapshot.cwd, chat.title, Instant.now().toString(), false)) + sessions

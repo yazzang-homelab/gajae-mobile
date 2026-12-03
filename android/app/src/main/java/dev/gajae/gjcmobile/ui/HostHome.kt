@@ -73,6 +73,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
+import dev.gajae.gjcmobile.core.tr
 
 /** What a host lands on: a new-chat composer, or the active chat. Hosts and sessions live in the drawer. */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -92,11 +93,11 @@ fun HostHome(model: AppModel, connection: HostConnection, onOpenSidebar: () -> U
                 navigationIcon = {
                     Row {
                         IconButton(onClick = onOpenSidebar) {
-                            Icon(Icons.Filled.Menu, contentDescription = if (pendingElsewhere) "사이드바 · 승인 대기 있음" else "사이드바",
+                            Icon(Icons.Filled.Menu, contentDescription = if (pendingElsewhere) tr("사이드바 · 승인 대기 있음", "Sidebar · approvals waiting", "侧边栏 · 有待批准项") else tr("사이드바", "Sidebar", "侧边栏"),
                                 tint = if (pendingElsewhere) Palette.strawGold else Palette.cream)
                         }
                         if (active != null) {
-                            IconButton(onClick = { connection.startNewChat(active.cwd) }) { Icon(Icons.Filled.Create, contentDescription = "새 채팅") }
+                            IconButton(onClick = { connection.startNewChat(active.cwd) }) { Icon(Icons.Filled.Create, contentDescription = tr("새 채팅", "New chat", "新聊天")) }
                         }
                     }
                 },
@@ -160,9 +161,9 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
         ) {
             Spacer(Modifier.size(16.dp))
             Image(painterResource(R.drawable.mascot), contentDescription = null, modifier = Modifier.size(120.dp))
-            Text("무엇을 맡길까요?", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Palette.cream)
+            Text(tr("무엇을 맡길까요?", "What should gjc work on?", "要让 gjc 做什么？"), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = Palette.cream)
             Text(
-                if (effectiveCwd.isEmpty()) "작업 디렉터리" else displayPath(effectiveCwd),
+                if (effectiveCwd.isEmpty()) tr("작업 디렉터리", "Working directory", "工作目录") else displayPath(effectiveCwd),
                 style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace, color = Palette.muted, maxLines = 1,
                 modifier = Modifier.card().clickable { cwdDraft = effectiveCwd; editingCwd = true }.padding(horizontal = 10.dp, vertical = 6.dp),
             )
@@ -170,8 +171,8 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
             if (recent.isNotEmpty()) {
                 Column(Modifier.fillMaxWidth().card().padding(12.dp)) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("최근 세션", style = MaterialTheme.typography.labelMedium, color = Palette.muted, modifier = Modifier.weight(1f))
-                        TextButton(onClick = onShowSessions) { Text("전체 보기", color = Palette.strawGold) }
+                        Text(tr("최근 세션", "Recent sessions", "最近会话"), style = MaterialTheme.typography.labelMedium, color = Palette.muted, modifier = Modifier.weight(1f))
+                        TextButton(onClick = onShowSessions) { Text(tr("전체 보기", "Show all", "查看全部"), color = Palette.strawGold) }
                     }
                     recent.forEachIndexed { index, session ->
                         SessionRow(session, Modifier.fillMaxWidth().clickable { connection.activeChat = connection.chat(session) }.padding(vertical = 8.dp))
@@ -183,7 +184,7 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
         Composer(
             draft = draft,
             onDraft = { draft = it },
-            placeholder = "gjc에게 지시",
+            placeholder = tr("gjc에게 지시", "Instruct gjc", "向 gjc 下达指令"),
             attachments = attachments,
             onAttach = { attachments = attachments + it },
             onRemove = { a -> attachments = attachments.filter { it.id != a.id } },
@@ -198,7 +199,7 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
                 if (starting) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(Modifier.size(14.dp), color = Palette.strawGold, strokeWidth = 2.dp)
-                        Text(" 호스트에서 세션을 준비하는 중…", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+                        Text(tr(" 호스트에서 세션을 준비하는 중…", " Preparing a session on the host…", " 正在主机上准备会话…"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
                     }
                 }
             },
@@ -213,22 +214,22 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
     if (editingCwd) {
         AlertDialog(
             onDismissRequest = { editingCwd = false },
-            title = { Text("작업 디렉터리") },
+            title = { Text(tr("작업 디렉터리", "Working directory", "工作目录")) },
             text = {
                 Column {
                     Text(
-                        "호스트 PC에서 gjc가 실행될 절대 경로입니다(예: C:\\AI\\shared, /home/me/project). " +
-                            "「기본값으로 저장」하면 이 호스트의 새 채팅이 늘 이 경로에서 시작합니다.",
+                        tr("호스트 PC에서 gjc가 실행될 절대 경로입니다(예: C:\\AI\\shared, /home/me/project). ", "Absolute path on the host PC where gjc runs (for example C:\\AI\\shared, /home/me/project). ", "主机电脑上运行 gjc 的绝对路径（例如 C:\\AI\\shared、/home/me/project）。") +
+                            tr("「기본값으로 저장」하면 이 호스트의 새 채팅이 늘 이 경로에서 시작합니다.", "With \"Save as default\", new chats on this host always start in this path.", "选择“保存为默认”后，此主机上的新聊天将始终从该路径开始。"),
                         color = Palette.muted,
                     )
                     val bridgeDefault = connection.info?.defaultCwd.orEmpty()
                     Text(
-                        connection.host.preferredCwd?.let { "저장된 기본값: $it" }
-                            ?: if (bridgeDefault.isEmpty()) "저장된 기본값 없음" else "저장된 기본값 없음 — 브리지 기본값 $bridgeDefault",
+                        connection.host.preferredCwd?.let { tr("저장된 기본값: $it", "Saved default: $it", "已保存的默认值：$it") }
+                            ?: if (bridgeDefault.isEmpty()) tr("저장된 기본값 없음", "No saved default", "没有已保存的默认值") else tr("저장된 기본값 없음 — 브리지 기본값 $bridgeDefault", "No saved default; bridge default $bridgeDefault", "没有已保存的默认值；桥接器默认值 $bridgeDefault"),
                         style = MaterialTheme.typography.labelMedium,
                         color = Palette.muted,
                     )
-                    OutlinedTextField(cwdDraft, { cwdDraft = it }, placeholder = { Text("경로") }, singleLine = true)
+                    OutlinedTextField(cwdDraft, { cwdDraft = it }, placeholder = { Text(tr("경로", "Path", "路径")) }, singleLine = true)
                     Column {
                         TextButton(
                             onClick = {
@@ -237,27 +238,27 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
                                 editingCwd = false
                             },
                             enabled = cwdDraft.isNotBlank(),
-                        ) { Text("기본값으로 저장") }
+                        ) { Text(tr("기본값으로 저장", "Save as default", "保存为默认")) }
                         if (connection.host.preferredCwd != null) {
                             TextButton(onClick = {
                                 connection.setPreferredCwd(null)
                                 connection.draftCwd = null
                                 editingCwd = false
-                            }) { Text("기본값 해제", color = Palette.gajaeRed) }
+                            }) { Text(tr("기본값 해제", "Clear default", "清除默认"), color = Palette.gajaeRed) }
                         }
                     }
                 }
             },
-            confirmButton = { TextButton(onClick = { connection.draftCwd = cwdDraft.ifEmpty { null }; editingCwd = false }) { Text("이번 채팅에만 적용") } },
-            dismissButton = { TextButton(onClick = { editingCwd = false }) { Text("취소") } },
+            confirmButton = { TextButton(onClick = { connection.draftCwd = cwdDraft.ifEmpty { null }; editingCwd = false }) { Text(tr("이번 채팅에만 적용", "Use for this chat only", "仅用于本次聊天")) } },
+            dismissButton = { TextButton(onClick = { editingCwd = false }) { Text(tr("취소", "Cancel", "取消")) } },
         )
     }
 }
 
 fun statusText(status: HostConnection.Status): String = when (status) {
-    HostConnection.Status.Connecting -> "호스트에 연결하는 중…"
+    HostConnection.Status.Connecting -> tr("호스트에 연결하는 중…", "Connecting to the host…", "正在连接主机…")
     is HostConnection.Status.Failed -> status.reason
-    else -> "호스트에 연결되지 않았습니다."
+    else -> tr("호스트에 연결되지 않았습니다.", "Not connected to the host.", "未连接到主机。")
 }
 
 /** Shared composer row: error line, header slot, attachment chips, + menu (사진/파일), text field, send. */
@@ -294,7 +295,7 @@ fun Composer(
         error?.let {
             Row(verticalAlignment = Alignment.Top) {
                 Text(it, style = MaterialTheme.typography.labelMedium, color = Palette.gajaeRed, modifier = Modifier.weight(1f))
-                IconButton(onClick = onDismissError, modifier = Modifier.size(24.dp)) { Icon(Icons.Filled.Close, contentDescription = "오류 닫기", tint = Palette.muted) }
+                IconButton(onClick = onDismissError, modifier = Modifier.size(24.dp)) { Icon(Icons.Filled.Close, contentDescription = tr("오류 닫기", "Dismiss error", "关闭错误"), tint = Palette.muted) }
             }
         }
         header()
@@ -304,20 +305,20 @@ fun Composer(
                     Row(Modifier.card().padding(6.dp), verticalAlignment = Alignment.CenterVertically) {
                         Text(a.name, style = MaterialTheme.typography.labelMedium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 120.dp))
                         Text(" ${formatBytes(a.data.size)}", style = MaterialTheme.typography.labelSmall, color = Palette.muted)
-                        IconButton(onClick = { onRemove(a) }, modifier = Modifier.size(24.dp)) { Icon(Icons.Filled.Close, contentDescription = "${a.name} 제거", tint = Palette.muted) }
+                        IconButton(onClick = { onRemove(a) }, modifier = Modifier.size(24.dp)) { Icon(Icons.Filled.Close, contentDescription = tr("${a.name} 제거", "Remove ${a.name}", "移除 ${a.name}"), tint = Palette.muted) }
                     }
                 }
             }
         }
         Row(verticalAlignment = Alignment.Bottom) {
             Box {
-                IconButton(onClick = { menu = true }, enabled = attachEnabled) { Icon(Icons.Filled.AddCircle, contentDescription = "첨부") }
+                IconButton(onClick = { menu = true }, enabled = attachEnabled) { Icon(Icons.Filled.AddCircle, contentDescription = tr("첨부", "Attach", "附件")) }
                 DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                    DropdownMenuItem(text = { Text("사진") }, onClick = {
+                    DropdownMenuItem(text = { Text(tr("사진", "Photo", "照片")) }, onClick = {
                         menu = false
                         photos.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
                     })
-                    DropdownMenuItem(text = { Text("파일") }, onClick = { menu = false; files.launch(arrayOf("*/*")) })
+                    DropdownMenuItem(text = { Text(tr("파일", "File", "文件")) }, onClick = { menu = false; files.launch(arrayOf("*/*")) })
                 }
             }
             OutlinedTextField(
@@ -333,7 +334,7 @@ fun Composer(
             )
             IconButton(onClick = onSend, enabled = canSend) {
                 if (busy) CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                else Icon(Icons.AutoMirrored.Filled.Send, contentDescription = "보내기", tint = if (canSend) Palette.gajaeRed else Palette.muted)
+                else Icon(Icons.AutoMirrored.Filled.Send, contentDescription = tr("보내기", "Send", "发送"), tint = if (canSend) Palette.gajaeRed else Palette.muted)
             }
         }
         footer()
@@ -355,7 +356,7 @@ private fun displayName(context: Context, uri: Uri): String =
 private suspend fun loadImage(context: Context, uri: Uri): PendingAttachment = withContext(Dispatchers.IO) {
     val name = displayName(context, uri)
     val bytes = context.contentResolver.openInputStream(uri)!!.use { it.readBytes() }
-    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error("$name: 이미지를 읽을 수 없습니다.")
+    val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: error(tr("$name: 이미지를 읽을 수 없습니다.", "$name: cannot read the image.", "$name: 无法读取图片。"))
     val longest = maxOf(bitmap.width, bitmap.height)
     val scale = minOf(1f, AttachmentLimits.MAX_IMAGE_EDGE.toFloat() / longest)
     val resized = if (scale < 1f) Bitmap.createScaledBitmap(bitmap, (bitmap.width * scale).toInt(), (bitmap.height * scale).toInt(), true) else bitmap

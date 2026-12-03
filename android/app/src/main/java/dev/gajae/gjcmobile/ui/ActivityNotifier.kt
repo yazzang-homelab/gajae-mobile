@@ -14,6 +14,7 @@ import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
 import dev.gajae.gjcmobile.R
 import dev.gajae.gjcmobile.core.ActivityAlerts
+import dev.gajae.gjcmobile.core.tr
 
 /**
  * Posts local notifications for an ask and for working ↔ idle changes. Only works while the app process is alive
@@ -24,14 +25,19 @@ class ActivityNotifier(context: Context) {
     private val manager = NotificationManagerCompat.from(this.context)
 
     init {
+        registerChannels()
+    }
+
+    /** Creates the channels, or renames them in the current language: Android updates the name of an existing channel. */
+    fun registerChannels() {
         val system = this.context.getSystemService(NotificationManager::class.java)
         system.createNotificationChannel(
-            NotificationChannel(CHANNEL_ASK, "질문 대기", NotificationManager.IMPORTANCE_HIGH)
-                .apply { description = "gjc가 선택을 기다릴 때" },
+            NotificationChannel(CHANNEL_ASK, tr("질문 대기", "Question waiting", "问题待答"), NotificationManager.IMPORTANCE_HIGH)
+                .apply { description = tr("gjc가 선택을 기다릴 때", "When gjc waits for your choice", "gjc 等待你选择时") },
         )
         system.createNotificationChannel(
-            NotificationChannel(CHANNEL_STATUS, "작업 상태", NotificationManager.IMPORTANCE_DEFAULT)
-                .apply { description = "세션이 작업을 시작하거나 마쳤을 때" },
+            NotificationChannel(CHANNEL_STATUS, tr("작업 상태", "Work status", "运行状态"), NotificationManager.IMPORTANCE_DEFAULT)
+                .apply { description = tr("세션이 작업을 시작하거나 마쳤을 때", "When a session starts or finishes work", "会话开始或完成工作时") },
         )
     }
 
@@ -41,9 +47,9 @@ class ActivityNotifier(context: Context) {
             ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) return
         val (channel, title, body) = when (alert) {
-            is ActivityAlerts.Alert.Ask -> Triple(CHANNEL_ASK, "질문 대기 · $session", alert.title)
-            is ActivityAlerts.Alert.Started -> Triple(CHANNEL_STATUS, "작업 시작 · $session", null)
-            is ActivityAlerts.Alert.Finished -> Triple(CHANNEL_STATUS, "작업 끝 · $session", "응답을 기다리고 있습니다.")
+            is ActivityAlerts.Alert.Ask -> Triple(CHANNEL_ASK, tr("질문 대기 · $session", "Question waiting · $session", "问题待答 · $session"), alert.title)
+            is ActivityAlerts.Alert.Started -> Triple(CHANNEL_STATUS, tr("작업 시작 · $session", "Started · $session", "已开始 · $session"), null)
+            is ActivityAlerts.Alert.Finished -> Triple(CHANNEL_STATUS, tr("작업 끝 · $session", "Finished · $session", "已结束 · $session"), tr("응답을 기다리고 있습니다.", "Waiting for your reply.", "正在等待你的回复。"))
         }
         val open = PendingIntent.getActivity(
             context, 0,

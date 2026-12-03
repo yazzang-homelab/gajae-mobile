@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="widget_description">질문·승인 대기와 작업 중인 세션. 15분마다 확인합니다.</string>
+    <string name="app_name">Gajae Code</string>
+    <string name="widget_label">Gajae Code status</string>
+    <string name="widget_description">Questions and approvals waiting, and sessions at work. Checked every 15 minutes.</string>
 </resources>

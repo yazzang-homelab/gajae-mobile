@@ -86,17 +86,17 @@ sealed class BridgeException(message: String) : Exception(message) {
     /** Handshake refused by the bridge (`{t:"error"}`): retrying another endpoint cannot help. */
     class Rejected(val code: String, val detail: String) : BridgeException(
         when (code) {
-            "unknown_device" -> "이 호스트와 페어링되지 않은 기기입니다. 다시 페어링하세요."
-            "pairing_invalid" -> "페어링 코드가 만료됐거나 이미 사용됐습니다. 호스트에서 `gjcm-bridge pair`를 다시 실행하세요."
-            "pairing_busy" -> "호스트가 다른 페어링을 처리하는 중입니다. 잠시 후 다시 시도하세요."
+            "unknown_device" -> tr("이 호스트와 페어링되지 않은 기기입니다. 다시 페어링하세요.", "This device is not paired with this host. Pair again.", "此设备未与该主机配对。请重新配对。")
+            "pairing_invalid" -> tr("페어링 코드가 만료됐거나 이미 사용됐습니다. 호스트에서 `gjcm-bridge pair`를 다시 실행하세요.", "The pairing code expired or was already used. Run `gjcm-bridge pair` on the host again.", "配对码已过期或已被使用。请在主机上重新运行 `gjcm-bridge pair`。")
+            "pairing_busy" -> tr("호스트가 다른 페어링을 처리하는 중입니다. 잠시 후 다시 시도하세요.", "The host is handling another pairing. Try again in a moment.", "主机正在处理另一个配对。请稍后重试。")
             else -> "$detail ($code)"
         },
     )
     /** A JSON-RPC error from the bridge; [reason] is its `data.code` (`host_turn`, `prompt_too_large`, ...) when sent. */
     class Remote(val code: Int, detail: String, val reason: String? = null) : BridgeException(detail)
-    class ProtocolViolation(detail: String) : BridgeException("브리지 프로토콜 오류: $detail")
-    class Disconnected : BridgeException("호스트와 연결이 끊겼습니다.")
-    class NoReachableEndpoint : BridgeException("호스트에 연결할 수 없습니다. 같은 네트워크 또는 Tailscale에 연결돼 있는지 확인하세요.")
+    class ProtocolViolation(detail: String) : BridgeException(tr("브리지 프로토콜 오류: $detail", "Bridge protocol error: $detail", "桥接器协议错误：$detail"))
+    class Disconnected : BridgeException(tr("호스트와 연결이 끊겼습니다.", "Disconnected from the host.", "与主机的连接已断开。"))
+    class NoReachableEndpoint : BridgeException(tr("호스트에 연결할 수 없습니다. 같은 네트워크 또는 Tailscale에 연결돼 있는지 확인하세요.", "Cannot reach the host. Check that you are on the same network or on Tailscale.", "无法连接到主机。请确认已连接到同一网络或 Tailscale。"))
     class Closed(val code: Int, val reason: String) : BridgeException(reason.ifEmpty { "connection closed ($code)" })
 
     /** A device-code pairing (gjcm-code-v1, #128) that failed; [failure] picks the message, [left] is the bridge's remaining attempts. */
@@ -125,30 +125,30 @@ enum class CodeFailure {
 
 fun codeFailureMessage(failure: CodeFailure, left: Int? = null, address: CodeAddress? = null, position: Int? = null): String = when (failure) {
     CodeFailure.CODE_FORMAT ->
-        if (position != null) "코드가 올바르지 않습니다. ${position}번째 글자를 확인하세요." else "코드가 올바르지 않습니다. 입력한 코드를 다시 확인하세요."
-    CodeFailure.CODE_UNSUPPORTED -> "첫 글자를 다시 확인하세요. 맞게 입력했다면 이 앱이 모르는 코드 형식이니 앱을 업데이트하세요."
+        if (position != null) tr("코드가 올바르지 않습니다. ${position}번째 글자를 확인하세요.", "The code is not valid. Check character ${position}.", "配对码无效。请检查第 ${position} 个字符。") else tr("코드가 올바르지 않습니다. 입력한 코드를 다시 확인하세요.", "The code is not valid. Check the code you entered.", "配对码无效。请重新检查输入的配对码。")
+    CodeFailure.CODE_UNSUPPORTED -> tr("첫 글자를 다시 확인하세요. 맞게 입력했다면 이 앱이 모르는 코드 형식이니 앱을 업데이트하세요.", "Check the first character. If it is right, this app does not know the code format yet; update the app.", "请重新检查第一个字符。如果输入无误，说明本应用尚不支持该配对码格式，请更新应用。")
     CodeFailure.CONNECT_TIMEOUT ->
         if (address == null) {
-            "호스트에 닿지 않습니다. 폰의 Tailscale이나 같은 Wi-Fi를 확인하세요."
+            tr("호스트에 닿지 않습니다. 폰의 Tailscale이나 같은 Wi-Fi를 확인하세요.", "Cannot reach the host. Check Tailscale on the phone or that you are on the same Wi-Fi.", "无法连接到主机。请检查手机上的 Tailscale，或确认在同一 Wi-Fi 下。")
         } else if (address.range == CodeRange.TAILSCALE) {
-            "${address.ip}(Tailscale)에 닿지 않습니다. 폰의 Tailscale이나 같은 Wi-Fi를 확인하세요. 폰이 Tailscale 밖이면 호스트에서 `pair --code-lan`을 쓰거나 QR을 쓰세요."
+            tr("${address.ip}(Tailscale)에 닿지 않습니다. 폰의 Tailscale이나 같은 Wi-Fi를 확인하세요. 폰이 Tailscale 밖이면 호스트에서 `pair --code-lan`을 쓰거나 QR을 쓰세요.", "Cannot reach ${address.ip} (Tailscale). Check Tailscale on the phone or that you are on the same Wi-Fi. If the phone is not on Tailscale, use `pair --code-lan` on the host or use the QR code.", "无法连接到 ${address.ip}（Tailscale）。请检查手机上的 Tailscale，或确认在同一 Wi-Fi 下。如果手机不在 Tailscale 中，请在主机上使用 `pair --code-lan`，或改用二维码。")
         } else {
-            "${address.ip}에 닿지 않습니다. 폰이 호스트와 같은 Wi-Fi에 있는지 확인하세요. 안 되면 QR을 쓰세요."
+            tr("${address.ip}에 닿지 않습니다. 폰이 호스트와 같은 Wi-Fi에 있는지 확인하세요. 안 되면 QR을 쓰세요.", "Cannot reach ${address.ip}. Check that the phone is on the same Wi-Fi as the host. If that fails, use the QR code.", "无法连接到 ${address.ip}。请确认手机与主机在同一 Wi-Fi 下。仍不行请改用二维码。")
         }
-    CodeFailure.CONNECT_REFUSED -> "호스트에서 `gjcm-bridge serve`가 실행 중인지, `pair`와 `serve`의 포트가 같은지 확인하세요."
-    CodeFailure.UNREACHABLE -> "호스트에 연결할 수 없습니다. 같은 네트워크 또는 Tailscale에 연결돼 있는지 확인하세요."
-    CodeFailure.DISCONNECTED -> "호스트와 연결이 끊겼습니다. 잠시 후 다시 시도하세요. 계속되면 호스트에서 `gjcm-bridge pair`를 다시 실행하세요."
-    CodeFailure.RESPONSE_LOST -> "호스트 응답이 끊겼습니다. 남은 시도가 줄었을 수 있습니다. 잠시 후 다시 시도하세요."
-    CodeFailure.BRIDGE_OUTDATED -> "호스트의 gjcm-bridge를 0.1.6 이상으로 업데이트하거나 QR을 쓰세요."
-    CodeFailure.CODE_EXPIRED -> "코드가 만료됐거나 이미 사용됐습니다. 호스트에서 `gjcm-bridge pair`를 다시 실행하세요."
+    CodeFailure.CONNECT_REFUSED -> tr("호스트에서 `gjcm-bridge serve`가 실행 중인지, `pair`와 `serve`의 포트가 같은지 확인하세요.", "Check that `gjcm-bridge serve` is running on the host and that `pair` and `serve` use the same port.", "请确认主机上正在运行 `gjcm-bridge serve`，且 `pair` 与 `serve` 使用相同端口。")
+    CodeFailure.UNREACHABLE -> tr("호스트에 연결할 수 없습니다. 같은 네트워크 또는 Tailscale에 연결돼 있는지 확인하세요.", "Cannot reach the host. Check that you are on the same network or on Tailscale.", "无法连接到主机。请确认已连接到同一网络或 Tailscale。")
+    CodeFailure.DISCONNECTED -> tr("호스트와 연결이 끊겼습니다. 잠시 후 다시 시도하세요. 계속되면 호스트에서 `gjcm-bridge pair`를 다시 실행하세요.", "Disconnected from the host. Try again in a moment. If it keeps happening, run `gjcm-bridge pair` on the host again.", "与主机的连接已断开。请稍后重试。如果反复出现，请在主机上重新运行 `gjcm-bridge pair`。")
+    CodeFailure.RESPONSE_LOST -> tr("호스트 응답이 끊겼습니다. 남은 시도가 줄었을 수 있습니다. 잠시 후 다시 시도하세요.", "The host's answer was cut off. An attempt may have been used up. Try again in a moment.", "主机的响应中断了，剩余尝试次数可能已减少。请稍后重试。")
+    CodeFailure.BRIDGE_OUTDATED -> tr("호스트의 gjcm-bridge를 0.1.6 이상으로 업데이트하거나 QR을 쓰세요.", "Update gjcm-bridge on the host to 0.1.6 or later, or use the QR code.", "请将主机上的 gjcm-bridge 更新到 0.1.6 或更高版本，或改用二维码。")
+    CodeFailure.CODE_EXPIRED -> tr("코드가 만료됐거나 이미 사용됐습니다. 호스트에서 `gjcm-bridge pair`를 다시 실행하세요.", "The code expired or was already used. Run `gjcm-bridge pair` on the host again.", "配对码已过期或已被使用。请在主机上重新运行 `gjcm-bridge pair`。")
     CodeFailure.CODE_WRONG ->
-        "코드가 맞지 않습니다(가장 최근 `pair`의 코드인지 확인)." + (left?.let { " 남은 시도 ${it}회" } ?: "")
-    CodeFailure.CODE_LOCKED -> "틀린 시도가 많아 코드가 폐기됐습니다. `pair`를 다시 실행하세요."
-    CodeFailure.CODE_BUSY -> "다른 기기가 이 코드로 연결 중이거나 호스트가 다른 페어링을 처리하는 중입니다. 잠시 후 다시 시도하세요."
-    CodeFailure.BAD_PAKE -> "호스트와 프로토콜이 맞지 않습니다. 앱과 브리지를 업데이트하세요."
-    CodeFailure.PAKE_FAILED -> "호스트 확인에 실패했습니다. 코드를 다시 확인하세요."
-    CodeFailure.HELLO_FAILED -> "인증은 끝났지만 연결하지 못했습니다. 다시 시도를 누르세요."
-    CodeFailure.HELLO_EXPIRED -> "코드가 만료됐습니다. 호스트에서 `pair`를 다시 실행하세요."
+        tr("코드가 맞지 않습니다(가장 최근 `pair`의 코드인지 확인).", "The code does not match (check that it is from the latest `pair`).", "配对码不匹配（请确认是最近一次 `pair` 生成的配对码）。") + (left?.let { tr(" 남은 시도 ${it}회", " ${enCount(it, "attempt", "attempts")} left.", "剩余 ${it} 次尝试。") } ?: "")
+    CodeFailure.CODE_LOCKED -> tr("틀린 시도가 많아 코드가 폐기됐습니다. `pair`를 다시 실행하세요.", "Too many wrong attempts; the code was discarded. Run `pair` again.", "错误尝试次数过多，配对码已作废。请重新运行 `pair`。")
+    CodeFailure.CODE_BUSY -> tr("다른 기기가 이 코드로 연결 중이거나 호스트가 다른 페어링을 처리하는 중입니다. 잠시 후 다시 시도하세요.", "Another device is pairing with this code or the host is handling another pairing. Try again in a moment.", "另一台设备正在使用此配对码连接，或主机正在处理另一个配对。请稍后重试。")
+    CodeFailure.BAD_PAKE -> tr("호스트와 프로토콜이 맞지 않습니다. 앱과 브리지를 업데이트하세요.", "The host speaks a different protocol. Update the app and the bridge.", "与主机的协议不匹配。请更新应用和桥接器。")
+    CodeFailure.PAKE_FAILED -> tr("호스트 확인에 실패했습니다. 코드를 다시 확인하세요.", "Could not verify the host. Check the code again.", "主机验证失败。请重新检查配对码。")
+    CodeFailure.HELLO_FAILED -> tr("인증은 끝났지만 연결하지 못했습니다. 다시 시도를 누르세요.", "Verified, but the connection failed. Tap Retry.", "验证已完成，但连接失败。请点击“重试”。")
+    CodeFailure.HELLO_EXPIRED -> tr("코드가 만료됐습니다. 호스트에서 `pair`를 다시 실행하세요.", "The code expired. Run `pair` on the host again.", "配对码已过期。请在主机上重新运行 `pair`。")
 }
 
 /** The offer a device-code exchange delivered and the address that answered it (the pairing hello tries it first). */

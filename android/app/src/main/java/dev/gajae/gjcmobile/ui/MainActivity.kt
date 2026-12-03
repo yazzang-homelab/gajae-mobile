@@ -10,6 +10,7 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.runtime.key
 
 class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
@@ -23,7 +24,8 @@ class MainActivity : ComponentActivity() {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) notificationPermission.launch(Manifest.permission.POST_NOTIFICATIONS)
         if (savedInstanceState == null) handle(intent)
-        setContent { GjcTheme { RootScreen(model) } }
+        model.syncLanguage() // the device language may have changed while the app follows the system
+        setContent { GjcTheme { key(model.language) { RootScreen(model) } } }
     }
 
     override fun onNewIntent(intent: Intent) {

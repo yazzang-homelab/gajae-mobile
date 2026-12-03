@@ -132,7 +132,7 @@ class SessionTranscript {
             "x_gjcm_permission_mode" -> PermissionMode.of(u["mode"].str)?.let { permissionMode = it }
             "x_gjcm_agent_exit" -> {
                 running = false
-                push(TranscriptItem.Kind.Notice("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다."))
+                push(TranscriptItem.Kind.Notice(tr("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다.", "The gjc process on the host exited. It restarts with the next request.", "主机上的 gjc 进程已退出，将在下一次请求时重新启动。")))
             }
         }
     }
@@ -150,7 +150,7 @@ class SessionTranscript {
         val attachments = mutableListOf<Attachment>()
         when (content["type"].str) {
             "text" -> text = content["text"].str ?: ""
-            "image" -> attachments += Attachment("이미지", Attachment.Kind.Image(content["mimeType"].str ?: "image/png", content["data"].str ?: ""))
+            "image" -> attachments += Attachment(tr("이미지", "Image", "图片"), Attachment.Kind.Image(content["mimeType"].str ?: "image/png", content["data"].str ?: ""))
             "resource_link" -> {
                 val uri = content["uri"].str ?: ""
                 attachments += Attachment(
@@ -188,7 +188,7 @@ class SessionTranscript {
         val id = u["toolCallId"].str ?: return
         val index = toolIndex[id]
         var call = (index?.let { rows[it].kind as? TranscriptItem.Kind.Tool })?.call
-            ?: ToolCall(id, "도구", null, "pending", null, "")
+            ?: ToolCall(id, tr("도구", "Tool", "工具"), null, "pending", null, "")
         u["title"].str?.let { call = call.copy(title = it) }
         u["kind"].str?.let { call = call.copy(kind = it) }
         u["status"].str?.let { call = call.copy(status = it) }

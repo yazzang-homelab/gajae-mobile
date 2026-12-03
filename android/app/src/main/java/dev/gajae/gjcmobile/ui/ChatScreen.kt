@@ -82,6 +82,8 @@ import dev.gajae.gjcmobile.core.TranscriptItem
 import dev.gajae.gjcmobile.core.prettyText
 import kotlinx.coroutines.launch
 import java.util.Base64
+import dev.gajae.gjcmobile.core.enCount
+import dev.gajae.gjcmobile.core.tr
 
 @Composable
 fun ChatTitle(chat: ChatModel) {
@@ -105,37 +107,37 @@ fun ChatActions(model: AppModel, chat: ChatModel) {
     var menu by remember { mutableStateOf(false) }
     var modelSheet by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    IconButton(onClick = { modelSheet = true }, enabled = chat.connected) { Icon(Icons.Filled.Settings, contentDescription = "모델") }
+    IconButton(onClick = { modelSheet = true }, enabled = chat.connected) { Icon(Icons.Filled.Settings, contentDescription = tr("모델", "Model", "模型")) }
     Box {
-        IconButton(onClick = { menu = true }, enabled = chat.connected) { Icon(Icons.Filled.MoreVert, contentDescription = "세션 메뉴") }
+        IconButton(onClick = { menu = true }, enabled = chat.connected) { Icon(Icons.Filled.MoreVert, contentDescription = tr("세션 메뉴", "Session menu", "会话菜单")) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
             DropdownMenuItem(text = { Text(modelSummary(chat)) }, onClick = { menu = false; modelSheet = true })
-            DropdownMenuItem(text = { Text(if (model.showThinking) "추론 보기: 켬" else "추론 보기: 끔") }, onClick = { menu = false; model.toggleThinking() })
+            DropdownMenuItem(text = { Text(if (model.showThinking) tr("추론 보기: 켬", "Show reasoning: on", "显示推理：开") else tr("추론 보기: 끔", "Show reasoning: off", "显示推理：关")) }, onClick = { menu = false; model.toggleThinking() })
             DropdownMenuItem(
-                text = { Text(if (chat.fastMode == true) "빠른 모드: 켬" else "빠른 모드: 끔") },
+                text = { Text(if (chat.fastMode == true) tr("빠른 모드: 켬", "Fast mode: on", "快速模式：开") else tr("빠른 모드: 끔", "Fast mode: off", "快速模式：关")) },
                 onClick = { menu = false; scope.launch { chat.setFast(chat.fastMode != true) } },
             )
             // Each tap moves to the next mode, like the TUI's mode-cycling hotkeys.
             chat.permissionMode?.let { mode ->
                 DropdownMenuItem(
-                    text = { Text("권한모드: ${mode.label}") },
+                    text = { Text(tr("권한모드: ${mode.label}", "Permission mode: ${mode.label}", "权限模式：${mode.label}")) },
                     onClick = { menu = false; scope.launch { chat.cyclePermissionMode() } },
                 )
             }
-            DropdownMenuItem(text = { Text("/btw 잠깐 묻기 (기록 안 남음)") }, onClick = { menu = false; chat.openBtw() })
+            DropdownMenuItem(text = { Text(tr("/btw 잠깐 묻기 (기록 안 남음)", "/btw quick question (not saved)", "/btw 快速提问（不保存）")) }, onClick = { menu = false; chat.openBtw() })
             HorizontalDivider()
-            DropdownMenuItem(text = { Text("마지막 답변 복사") }, onClick = {
+            DropdownMenuItem(text = { Text(tr("마지막 답변 복사", "Copy last answer", "复制最后回答")) }, onClick = {
                 menu = false
                 val text = chat.lastAgentText
                 if (text != null) {
                     clipboard.setText(AnnotatedString(text))
-                    chat.notice("마지막 답변을 복사했습니다.")
+                    chat.notice(tr("마지막 답변을 복사했습니다.", "Copied the last answer.", "已复制最后的回答。"))
                 } else {
-                    chat.errorMessage = "복사할 답변이 없습니다."
+                    chat.errorMessage = tr("복사할 답변이 없습니다.", "There is no answer to copy.", "没有可复制的回答。")
                 }
             })
             DropdownMenuItem(
-                text = { Text("세션 삭제", color = Palette.gajaeRed) },
+                text = { Text(tr("세션 삭제", "Delete session", "删除会话"), color = Palette.gajaeRed) },
                 enabled = !chat.running,
                 onClick = { menu = false; confirmDelete = true },
             )
@@ -147,16 +149,16 @@ fun ChatActions(model: AppModel, chat: ChatModel) {
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("이 세션을 삭제할까요?") },
-            text = { Text("호스트의 gjc 세션 기록이 지워집니다.") },
-            confirmButton = { TextButton(onClick = { confirmDelete = false; scope.launch { chat.deleteSelf() } }) { Text("실행", color = Palette.gajaeRed) } },
-            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("취소") } },
+            title = { Text(tr("이 세션을 삭제할까요?", "Delete this session?", "删除此会话？")) },
+            text = { Text(tr("호스트의 gjc 세션 기록이 지워집니다.", "The gjc session history on the host is deleted.", "主机上的 gjc 会话记录将被删除。")) },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; scope.launch { chat.deleteSelf() } }) { Text(tr("실행", "Delete", "删除"), color = Palette.gajaeRed) } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(tr("취소", "Cancel", "取消")) } },
         )
     }
 }
 
 private fun modelSummary(chat: ChatModel): String {
-    val model = chat.configOption(ConfigTarget.MODEL)?.currentChoiceName ?: "모델"
+    val model = chat.configOption(ConfigTarget.MODEL)?.currentChoiceName ?: tr("모델", "Model", "模型")
     val effort = chat.configOption(ConfigTarget.THINKING)?.currentChoiceName ?: return model
     return "$model · $effort"
 }
@@ -169,7 +171,7 @@ private fun ModelSheet(chat: ChatModel, onDismiss: () -> Unit) {
     ModalBottomSheet(onDismissRequest = onDismiss, containerColor = Palette.ink) {
         Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
             val targets = listOf(ConfigTarget.THINKING, ConfigTarget.MODEL, ConfigTarget.MODE)
-            if (targets.none { chat.configOption(it) != null }) Text("이 세션에는 모델 설정이 없습니다.", color = Palette.muted)
+            if (targets.none { chat.configOption(it) != null }) Text(tr("이 세션에는 모델 설정이 없습니다.", "This session has no model settings.", "此会话没有模型设置。"), color = Palette.muted)
             for (target in targets) {
                 val option = chat.configOption(target) ?: continue
                 if (option.choices.isEmpty()) continue
@@ -187,7 +189,7 @@ private fun ModelSheet(chat: ChatModel, onDismiss: () -> Unit) {
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Text(choice.name, color = Palette.cream, modifier = Modifier.weight(1f))
-                        if (selected) Icon(Icons.Filled.CheckCircle, contentDescription = "선택됨", tint = Palette.gajaeRed)
+                        if (selected) Icon(Icons.Filled.CheckCircle, contentDescription = tr("선택됨", "Selected", "已选择"), tint = Palette.gajaeRed)
                     }
                 }
             }
@@ -219,21 +221,21 @@ fun ChatScreen(model: AppModel, chat: ChatModel) {
         ) {
             if (chat.loading) item { Row(verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Palette.strawGold)
-                Text("  세션을 불러오는 중…", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+                Text(tr("  세션을 불러오는 중…", "  Loading the session…", "  正在加载会话…"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
             } }
             items(chat.items, key = { it.id }) { TranscriptRow(it, model.showThinking) }
             if (chat.running) item {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = Palette.visorGreen)
-                    Text(chat.phase?.takeIf { it != "idle" } ?: "작업 중", style = MaterialTheme.typography.labelMedium, color = Palette.muted, modifier = Modifier.weight(1f))
+                    Text(chat.phase?.takeIf { it != "idle" } ?: tr("작업 중", "Working", "运行中"), style = MaterialTheme.typography.labelMedium, color = Palette.muted, modifier = Modifier.weight(1f))
                     if (chat.hasQueuedSteer) {
                         Button(
                             onClick = { scope.launch { chat.interrupt() } },
                             enabled = !chat.sending,
                             colors = ButtonDefaults.buttonColors(containerColor = Palette.strawGold, contentColor = Palette.ink),
-                        ) { Text("끼어들기") }
+                        ) { Text(tr("끼어들기", "Interrupt", "插入指令")) }
                     }
-                    OutlinedButton(onClick = { scope.launch { chat.cancel() } }, colors = ButtonDefaults.outlinedButtonColors(contentColor = Palette.gajaeRed)) { Text("중단") }
+                    OutlinedButton(onClick = { scope.launch { chat.cancel() } }, colors = ButtonDefaults.outlinedButtonColors(contentColor = Palette.gajaeRed)) { Text(tr("중단", "Stop", "停止")) }
                 }
             }
         }
@@ -243,7 +245,7 @@ fun ChatScreen(model: AppModel, chat: ChatModel) {
         Composer(
             draft = chat.draft,
             onDraft = { chat.draft = it },
-            placeholder = if (chat.running) "끼어들 지시 (진행 중인 턴에 전달)" else "gjc에게 지시 · /btw 잠깐 묻기",
+            placeholder = if (chat.running) tr("끼어들 지시 (진행 중인 턴에 전달)", "Steer (goes into the running turn)", "插入指令（发送到正在进行的回合）") else tr("gjc에게 지시 · /btw 잠깐 묻기", "Instruct gjc · /btw quick question", "向 gjc 下达指令 · /btw 快速提问"),
             attachments = chat.attachments,
             onAttach = { chat.attachments = chat.attachments + it },
             onRemove = { a -> chat.attachments = chat.attachments.filter { it.id != a.id } },
@@ -257,18 +259,18 @@ fun ChatScreen(model: AppModel, chat: ChatModel) {
             header = {
                 if (chat.queued.isNotEmpty()) {
                     Text(
-                        "전달 대기 ${chat.queued.size}건: ${chat.queued.last().text}",
+                        tr("전달 대기 ${chat.queued.size}건: ${chat.queued.last().text}", "${chat.queued.size} waiting to deliver: ${chat.queued.last().text}", "${chat.queued.size} 条待送达：${chat.queued.last().text}"),
                         style = MaterialTheme.typography.labelMedium, color = Palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                     )
                 }
                 chat.heldPhotoMessage?.let { held ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "턴이 끝나면 보냄: 첨부 ${held.attachments.size}개 ${held.text}",
+                            tr("턴이 끝나면 보냄: 첨부 ${held.attachments.size}개 ${held.text}", "Sends when the turn ends: ${enCount(held.attachments.size, "attachment", "attachments")} ${held.text}", "回合结束后发送：${held.attachments.size} 个附件 ${held.text}"),
                             style = MaterialTheme.typography.labelMedium, color = Palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
-                        TextButton(onClick = { chat.cancelHeldPhotoMessage() }) { Text("취소") }
+                        TextButton(onClick = { chat.cancelHeldPhotoMessage() }) { Text(tr("취소", "Cancel", "取消")) }
                     }
                 }
                 chat.uploadProgress?.takeIf { it < 1 }?.let { LinearProgressIndicator(progress = { it.toFloat() }, color = Palette.strawGold, modifier = Modifier.fillMaxWidth()) }
@@ -298,8 +300,8 @@ fun TranscriptRow(item: TranscriptItem, showThinking: Boolean) {
         is TranscriptItem.Kind.Plan -> PlanView(kind.entries)
         is TranscriptItem.Kind.TurnEnded -> when {
             kind.error != null -> Text("⚠ ${kind.error}", style = MaterialTheme.typography.labelMedium, color = Palette.gajaeRed)
-            kind.stopReason == "cancelled" -> Text("중단됨", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
-            kind.stopReason != "end_turn" -> Text("종료: ${kind.stopReason}", style = MaterialTheme.typography.labelMedium, color = Palette.strawGold)
+            kind.stopReason == "cancelled" -> Text(tr("중단됨", "Stopped", "已停止"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+            kind.stopReason != "end_turn" -> Text(tr("종료: ${kind.stopReason}", "Ended: ${kind.stopReason}", "已结束：${kind.stopReason}"), style = MaterialTheme.typography.labelMedium, color = Palette.strawGold)
         }
         is TranscriptItem.Kind.Notice -> Row(verticalAlignment = Alignment.CenterVertically) {
             Icon(Icons.Filled.Info, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(14.dp))
@@ -417,7 +419,7 @@ private fun ThoughtView(text: String, show: Boolean) {
             Modifier.then(if (show) Modifier else Modifier.clickable { expanded = !expanded }),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text("추론", style = MaterialTheme.typography.labelMedium, color = Palette.muted)
+            Text(tr("추론", "Reasoning", "推理"), style = MaterialTheme.typography.labelMedium, color = Palette.muted)
             if (!show) Icon(if (expanded) Icons.Filled.KeyboardArrowUp else Icons.Filled.KeyboardArrowDown, contentDescription = null, tint = Palette.muted, modifier = Modifier.size(16.dp))
         }
         if (show || expanded) SelectionContainer { Text(inlineMarkdown(text), style = MaterialTheme.typography.bodySmall, color = Palette.muted) }
@@ -433,8 +435,8 @@ private fun ToolCallView(call: ToolCall) {
     ) {
         Row(Modifier.fillMaxWidth().clickable { expanded = !expanded }, verticalAlignment = Alignment.CenterVertically) {
             when (call.status) {
-                "completed" -> Icon(Icons.Filled.CheckCircle, contentDescription = "완료", tint = Palette.visorGreen, modifier = Modifier.size(16.dp))
-                "failed" -> Icon(Icons.Filled.Warning, contentDescription = "실패", tint = Palette.gajaeRed, modifier = Modifier.size(16.dp))
+                "completed" -> Icon(Icons.Filled.CheckCircle, contentDescription = tr("완료", "Done", "完成"), tint = Palette.visorGreen, modifier = Modifier.size(16.dp))
+                "failed" -> Icon(Icons.Filled.Warning, contentDescription = tr("실패", "Failed", "失败"), tint = Palette.gajaeRed, modifier = Modifier.size(16.dp))
                 else -> CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = Palette.strawGold)
             }
             Text(
@@ -462,21 +464,21 @@ private fun TerminalAskView(call: ToolCall) {
         Modifier.fillMaxWidth().card(stroke = when (call.status) { "failed" -> Palette.gajaeRed; "completed" -> Palette.shellLine; else -> Palette.strawGold }).padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp),
     ) {
-        Text("터미널 질문", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
+        Text(tr("터미널 질문", "Terminal question", "终端提问"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
         if (questions.isEmpty()) {
             // Without questions to show, the bridge's text stands in while waiting; once settled, output is the answer.
             if (!call.isFinished && call.output.isNotEmpty()) SelectionContainer { Text(call.output, style = MaterialTheme.typography.bodySmall, color = Palette.cream) }
         } else {
             questions.forEach { q ->
                 SelectionContainer { Text(q.question, style = MaterialTheme.typography.bodyMedium, color = Palette.cream) }
-                if (q.multi) Text("여러 개 선택", style = MaterialTheme.typography.labelSmall, color = Palette.muted)
+                if (q.multi) Text(tr("여러 개 선택", "Select any", "多选"), style = MaterialTheme.typography.labelSmall, color = Palette.muted)
                 q.options.forEach { Text("• $it", style = MaterialTheme.typography.labelMedium, color = Palette.muted) }
             }
         }
         when (call.status) {
-            "completed" -> Text("✓ " + call.output.ifEmpty { "터미널에서 답했습니다." }, style = MaterialTheme.typography.labelMedium, color = Palette.visorGreen)
-            "failed" -> Text("⚠ " + call.output.ifEmpty { "답을 받지 못했습니다." }, style = MaterialTheme.typography.labelMedium, color = Palette.gajaeRed)
-            else -> Text("터미널에서 답하세요. 승인 카드가 뜨면 폰에서도 고를 수 있습니다.", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
+            "completed" -> Text("✓ " + call.output.ifEmpty { tr("터미널에서 답했습니다.", "Answered in the terminal.", "已在终端中回答。") }, style = MaterialTheme.typography.labelMedium, color = Palette.visorGreen)
+            "failed" -> Text("⚠ " + call.output.ifEmpty { tr("답을 받지 못했습니다.", "No answer received.", "未收到回答。") }, style = MaterialTheme.typography.labelMedium, color = Palette.gajaeRed)
+            else -> Text(tr("터미널에서 답하세요. 승인 카드가 뜨면 폰에서도 고를 수 있습니다.", "Answer in the terminal. When an approval card appears, you can also choose on the phone.", "请在终端中回答。出现批准卡片时，也可以在手机上选择。"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
         }
     }
 }
@@ -484,7 +486,7 @@ private fun TerminalAskView(call: ToolCall) {
 @Composable
 private fun PlanView(entries: List<PlanEntry>) {
     Column(Modifier.fillMaxWidth().card().padding(10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        Text("계획", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
+        Text(tr("계획", "Plan", "计划"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
         entries.forEach { entry ->
             val done = entry.status == "completed"
             Text(
@@ -517,7 +519,7 @@ private fun AttachmentView(attachment: Attachment) {
 @Composable
 private fun PermissionCard(request: PermissionRequest, modifier: Modifier = Modifier, onChoose: (PermissionOption?) -> Unit) {
     Column(modifier.fillMaxWidth().card(stroke = Palette.strawGold).padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Text("승인 필요", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
+        Text(tr("승인 필요", "Approval needed", "需要批准"), style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.Bold, color = Palette.strawGold)
         Text(request.title, fontFamily = FontFamily.Monospace, color = Palette.cream)
         request.detail?.let {
             Box(Modifier.heightIn(max = 120.dp).verticalScroll(rememberScrollState())) {

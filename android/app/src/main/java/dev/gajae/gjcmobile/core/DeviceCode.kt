@@ -234,8 +234,8 @@ object CodeInputFormatter {
 
     /** The line under the field: the first bad character, else a refused over-long input; null when there is neither. */
     fun message(invalid: Invalid?, tooLong: Boolean): String? = when {
-        invalid != null -> "${invalid.position}번째 글자 '${invalid.char}'는 코드에 쓰지 않습니다. 0·O·1·I는 코드에 없습니다."
-        tooLong -> "코드는 최대 ${MAX_CHARS}자입니다. 호스트에 나온 코드만 입력하세요."
+        invalid != null -> tr("${invalid.position}번째 글자 '${invalid.char}'는 코드에 쓰지 않습니다. 0·O·1·I는 코드에 없습니다.", "Character ${invalid.position} '${invalid.char}' is not used in codes. Codes never contain 0, O, 1 or I.", "第 ${invalid.position} 个字符“${invalid.char}”不会出现在配对码中。配对码不含 0、O、1、I。")
+        tooLong -> tr("코드는 최대 ${MAX_CHARS}자입니다. 호스트에 나온 코드만 입력하세요.", "A code has at most ${MAX_CHARS} characters. Enter only the code shown on the host.", "配对码最多 ${MAX_CHARS} 个字符。请只输入主机上显示的配对码。")
         else -> null
     }
 

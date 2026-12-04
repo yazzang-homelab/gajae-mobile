@@ -92,6 +92,22 @@ const STALE_ATTACHMENT = "SDK session attachment is stale";
  * after a photo prompt; 800ms later it settled as cancelled and was kept).
  */
 const PREFLIGHT_CANCELLED = "Prompt preflight was cancelled before execution";
+/**
+ * How gjc refuses a prompt it never ran in a session a terminal hosts (measured 2026-12-03 on gjc 0.22.3): sent while
+ * the host compacts, `session/prompt` fails after 5s with data code `busy` ("Cannot submit work while compact is in
+ * progress."); sent behind a run that does not end within gjc's 30s wait (`GJC_PROMPT_IDLE_WAIT_MS`), the host logs
+ * "Timed out waiting for prior agent run to finish before prompting." and the phone gets "Prompt submission failed.".
+ * The echo had come both times, and the session file never got the message.
+ *
+ * gjc also refuses a prompt at the door while another prompt is still being settled (`conflict`, acp prompt admission,
+ * 0.22.3). A credentials refusal ("Authentication required", seen 2026-12-04: a 900-character phone message was lost to
+ * it) is counted only without output, like a failed submission: the same words could come from a run already under way.
+ * A failure gjc marks `phase: "post_start"` ran (measured 2026-12-04: "Agent run failed after execution started.").
+ */
+const REFUSED_CODES = new Set(["busy", "conflict"]);
+const SUBMISSION_FAILED = "Prompt submission failed";
+/** ACP's own auth_required error (-32000), as the phone showed it on 2026-12-04; told by its message when no data code comes. */
+const AUTH_REQUIRED = "Authentication required";
 
 export interface BufferedUpdate {
 	seq: number;
@@ -134,6 +150,15 @@ interface SessionState {
 	turnBehindHost?: boolean;
 	/** The text of that prompt when it carries attachments: still listed by gjc's queue means it waits there. */
 	turnAttachmentText?: string;
+	/** Whether the agent has said or done anything for that prompt: a prompt that failed before any of it never ran. */
+	turnOutput?: boolean;
+	/**
+	 * Whether that prompt is known to be with the model, so output counts as its own: at once when it did not go in
+	 * behind a host turn, else only once gjc's queue listed it and then no longer did. A prompt gjc never lists (its
+	 * 30s idle wait keeps it outside the queue) is not counted on a timeout: the host turn's output is not its own, and a
+	 * failure after it started is marked `phase: "post_start"` (gjc 0.22.3).
+	 */
+	turnHandedOver?: boolean;
 	/** That prompt's own message while it waits in gjc's queue (see `#holdEcho`). */
 	echoHold?: EchoHold;
 	/** The last `gjcPhase` gjc reported for the session (`session_info_update`). */
@@ -621,6 +646,9 @@ export class SessionHub {
 			if (sampledAt - hold.echoedAt < ECHO_QUEUE_GRACE_MS) return;
 		} else if (queue.some(m => m.id === hold.queueId)) {
 			return;
+		} else {
+			// Listed, now gone: gjc handed it to the model.
+			state.turnHandedOver = true;
 		}
 		this.#releaseEcho(state);
 	}
@@ -902,9 +930,11 @@ export class SessionHub {
 		if (typeof kind === "string" && STREAMED_TEXT_UPDATES.has(kind)) {
 			const text = (update.content as { text?: unknown } | undefined)?.text;
 			if (typeof text === "string") state.throughput.add(text);
+			if (state.turnHandedOver) state.turnOutput = true;
 			return;
 		}
 		if (kind === "tool_call" || kind === "tool_call_update") {
+			if (state.turnHandedOver) state.turnOutput = true;
 			const id = update.toolCallId;
 			if (typeof id !== "string") return;
 			if (update.status === "completed" || update.status === "failed") state.throughput.toolEnded(id);
@@ -1478,6 +1508,7 @@ export class SessionHub {
 		if (promptBytes > PROMPT_BYTES_LIMIT) throw promptTooLarge(params.prompt, promptBytes);
 		state.running = true;
 		// From here this prompt is what asks the phone; it ends behind whatever the cut turn left running.
+		const cutBefore = state.phoneTurnCut === true;
 		state.phoneTurnCut = false;
 		const turnId = crypto.randomUUID();
 		state.turnId = turnId;
@@ -1491,6 +1522,8 @@ export class SessionHub {
 				? { blocks: echoed, updates: [], text: queueText(params.prompt), before: new Set(state.queued.map(m => m.id)) }
 				: undefined;
 		state.stuckCheck = { at: Date.now() };
+		state.turnOutput = false;
+		state.turnHandedOver = !state.hostRunning;
 		this.#track(state, { sessionUpdate: "x_gjcm_turn_start" });
 		const turn: Promise<void> = acp.request("session/prompt", { sessionId: params.sessionId, prompt: params.prompt }).then(
 			result => {
@@ -1509,6 +1542,15 @@ export class SessionHub {
 				if (message.includes(STALE_ATTACHMENT)) state.loaded = false;
 				// A stop, not a failure; `undelivered` tells the phone that sent it to put the message back in its composer.
 				if (message.includes(PREFLIGHT_CANCELLED)) this.#endTurn(state, { sessionUpdate: TURN_END, stopReason: "cancelled", undelivered: true });
+				// Refused before it ran: the phone that sent it takes the message back instead of losing it behind the error.
+				else if (neverRan(error, message, state.turnOutput === true)) {
+					// It never ran, so it cut nothing; a turn cut before it (an ACP death under a phone turn) still runs.
+					if (cutBefore && state.inTmux) {
+						state.phoneTurnCut = true;
+						this.#watchCutTurn(state);
+					}
+					this.#endTurn(state, { sessionUpdate: TURN_END, stopReason: "error", error: message, undelivered: true });
+				}
 				else {
 					// The failure does not tell whether the TUI host took the prompt and runs it.
 					if (state.inTmux) {
@@ -2220,6 +2262,17 @@ function errorCode(error: unknown): unknown {
 /** A session a TUI hosts is deleted there (gjc refuses it over ACP). */
 function terminalSession(): AcpError {
 	return new AcpError(-32004, "PC 터미널(gjc TUI)에서 열려 있는 세션입니다. 그 창에서 /session delete로 지우거나, 창을 닫은 뒤 다시 지우세요.", { code: "terminal_session" });
+}
+
+/**
+ * Whether a failed `session/prompt` is one gjc never ran: refused as busy, or a failed submission with nothing from the
+ * agent since the prompt went in (a turn that died midway has said or done something by then).
+ */
+function neverRan(error: unknown, message: string, turnOutput: boolean): boolean {
+	const data = error instanceof AcpError ? (error.data as { code?: unknown; phase?: unknown } | undefined) : undefined;
+	if (data?.phase === "post_start") return false;
+	if (typeof data?.code === "string" && REFUSED_CODES.has(data.code)) return true;
+	return !turnOutput && (message.includes(SUBMISSION_FAILED) || message.includes(AUTH_REQUIRED));
 }
 
 function isActive(state: SessionState): boolean {

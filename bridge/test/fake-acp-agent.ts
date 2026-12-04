@@ -125,7 +125,7 @@ const terminalTurns = new Set<string>();
 // `orphan`: gjc no longer tracks it as the session's active prompt, so session/close does not settle it either.
 const queuedPrompts = new Map<
 	string,
-	{ steerId: string; blocks: any[]; taken?: boolean; orphan?: boolean; settle: (outcome: "consumed" | "removed" | "closed") => void }
+	{ steerId: string; blocks: any[]; taken?: boolean; orphan?: boolean; settle: (outcome: "consumed" | "removed" | "failed" | "closed") => void }
 >();
 // Sessions this process is attached to as a terminal's: a live TUI hosted them when they were loaded. Like gjc 0.20.0,
 // the attachment stays until session/close, also after that TUI ended, and session/delete refuses such a session.
@@ -368,13 +368,56 @@ async function handle(msg: any) {
 						const entry = { id: steerId, text: listed || (hasImage ? "[Image]" : ""), mode: ahead ? "followUp" : "steer", label: ahead ? "Follow-up" : "Steer" } as const;
 						steers.set(sid, [...(steers.get(sid) ?? []), entry]);
 					}, 400);
-				const outcome = await new Promise<"consumed" | "removed" | "closed">(settle => queuedPrompts.set(sid, { steerId, blocks: params.prompt, settle }));
+				const outcome = await new Promise<"consumed" | "removed" | "failed" | "closed">(settle => queuedPrompts.set(sid, { steerId, blocks: params.prompt, settle }));
 				if (outcome === "removed") return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Prompt submission failed." } });
+				if (outcome === "failed")
+					return write({
+						jsonrpc: "2.0",
+						id,
+						error: {
+							code: -32603,
+							message: "Internal error: Prompt submission failed.",
+							data: { code: "prompt_failed", details: "Agent run failed after execution started.", phase: "post_start" },
+						},
+					});
 				if (outcome === "closed") return reply({ stopReason: "cancelled" });
 				update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `받은 블록: ${params.prompt.map((b: any) => b.type).join(",")}` } });
 				reply({ stopReason: "end_turn" });
 				update(sid, { sessionUpdate: "session_info_update", _meta: { gjcPhase: "idle", running: false } });
 				return;
+			}
+			if (texts.join(" ").startsWith("compacting")) {
+				// Like gjc 0.22.3 in a session a terminal hosts while that host compacts (measured 2026-12-03): the echo comes,
+				// the prompt is refused after 5s (50ms here) and never reaches the session file.
+				for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
+				await Bun.sleep(50);
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32603, message: "Internal error: Cannot submit work while compact is in progress.", data: { code: "busy", details: "Cannot submit work while compact is in progress." } },
+				});
+			}
+			if (texts.join(" ").startsWith("noauth")) {
+				// Like gjc 0.22.3 when the session's model preset has no usable credentials (seen 2026-12-04): refused at
+				// admission, nothing is echoed.
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32000, message: 'Authentication required: Model preset "claude-mythos" has no usable provider credentials.' },
+				});
+			}
+			if (texts.join(" ").startsWith("behind") || texts.join(" ").startsWith("died")) {
+				// Like gjc 0.22.3 when the prior run does not end within its 30s wait (measured 2026-12-03, a phone prompt
+				// sent as the terminal's session compacted): the echo comes, then "Prompt submission failed.". "died" stands
+				// for a turn that failed the same way after the agent had started answering.
+				for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
+				if (texts.join(" ").startsWith("died")) update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "시작" } });
+				await Bun.sleep(50);
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32603, message: "Internal error: Prompt submission failed.", data: { code: "prompt_failed", details: "Prompt submission failed." } },
+				});
 			}
 			if (texts.join(" ").startsWith("preflight")) {
 				// Like gjc 0.19.3/0.20.0 in a session a terminal hosts, stopped before the prompt ran (measured 2026-11-08): the
@@ -605,6 +648,33 @@ async function handle(msg: any) {
 						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
 					}
 					update(params.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "terminal-tool", status: "completed" });
+					return reply({ accepted: true });
+				}
+				// "terminal says" stands for the TUI turn's own answer streaming while a phone prompt waits behind it.
+				if (text === "terminal says") {
+					update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "터미널 턴의 답" } });
+					return reply({ accepted: true });
+				}
+				// "terminal drops it" stands for gjc failing the phone prompt queued behind the TUI turn (gjc 0.22.3: its 30s
+				// wait for the prior run ran out), "Prompt submission failed." whether or not the turn had taken it.
+				if (text === "terminal drops it") {
+					const waiting = queuedPrompts.get(params.sessionId);
+					if (waiting) {
+						queuedPrompts.delete(params.sessionId);
+						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
+						waiting.settle("removed");
+					}
+					return reply({ accepted: true });
+				}
+				// "terminal fails it" stands for gjc failing the phone prompt after its run started, marked as such (gjc 0.22.3,
+				// measured 2026-12-04: `phase: "post_start"`).
+				if (text === "terminal fails it") {
+					const waiting = queuedPrompts.get(params.sessionId);
+					if (waiting) {
+						queuedPrompts.delete(params.sessionId);
+						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
+						waiting.settle("failed");
+					}
 					return reply({ accepted: true });
 				}
 				// "terminal esc" stands for the TUI's Esc on a run that carries the phone's prompt. Seen 2026-11-08 on pve3

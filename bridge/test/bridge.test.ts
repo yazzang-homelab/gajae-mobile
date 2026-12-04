@@ -1122,6 +1122,68 @@ describe("sessions over the bridge", () => {
 				expect(replay.updates.filter((u: any) => u.update.sessionUpdate === "user_message_chunk")).toHaveLength(c.echoed.length);
 			});
 
+		test("goes back to the phone when gjc fails it while it still waits, though the TUI turn streamed meanwhile", async () => {
+			// gjc 0.22.3 fails a prompt behind a run that outlasts its 30s wait with "Prompt submission failed."; the TUI
+			// turn's own output before that is not the prompt's.
+			const { client, sid } = await startTerminalTurn();
+			const { turnId } = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "기다리는 지시" }] });
+			await client.waitFor(e => e.ev === "session.status" && e.p.sessionId === sid && e.p.queued.some((m: any) => m.text === "기다리는 지시"), 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal says" } });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "agent_message_chunk", 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal drops it" } });
+			expect((await client.waitFor(turnEnd(sid), 3000)).p.update).toEqual({
+				sessionUpdate: TURN_END,
+				stopReason: "error",
+				error: "Prompt submission failed.",
+				undelivered: true,
+				turnId,
+			});
+		});
+
+		test("goes back to the phone when gjc never listed it and fails it after the TUI turn streamed", async () => {
+			// gjc 0.22.3 keeps a prompt in its 30s idle wait outside the queue ("즉시" makes the fake never list it): the echo
+			// is shown after the grace, but the TUI turn's output still is not the prompt's.
+			const { client, sid } = await startTerminalTurn();
+			const { turnId } = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "즉시 기다리는 지시" }] });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "user_message_chunk", 5000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal says" } });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "agent_message_chunk", 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal drops it" } });
+			expect((await client.waitFor(turnEnd(sid), 3000)).p.update).toEqual({
+				sessionUpdate: TURN_END,
+				stopReason: "error",
+				error: "Prompt submission failed.",
+				undelivered: true,
+				turnId,
+			});
+		});
+
+		test("is not given back when gjc never listed it but marks its failure as after the run started", async () => {
+			// Its own output is not counted (see the test above), so gjc's `phase: "post_start"` alone tells that it ran.
+			const { client, sid } = await startTerminalTurn();
+			const { turnId } = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "즉시 실행된 지시" }] });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "user_message_chunk", 5000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal says" } });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "agent_message_chunk", 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal fails it" } });
+			const end = (await client.waitFor(turnEnd(sid), 3000)).p.update;
+			expect(end.stopReason).toBe("error");
+			expect(end.turnId).toBe(turnId);
+			expect(end.undelivered).toBeUndefined();
+		});
+
+		test("is not given back when gjc fails it after the TUI turn took it and answered", async () => {
+			const { client, sid } = await startTerminalTurn();
+			const { turnId } = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "넘겨진 지시" }] });
+			await client.waitFor(e => e.ev === "session.status" && e.p.sessionId === sid && e.p.queued.some((m: any) => m.text === "넘겨진 지시"), 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal step" } });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "user_message_chunk", 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal says" } });
+			await client.waitFor(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "agent_message_chunk", 3000);
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal drops it" } });
+			expect((await client.waitFor(turnEnd(sid), 3000)).p.update).toEqual({ sessionUpdate: TURN_END, stopReason: "error", error: "Prompt submission failed.", turnId });
+		});
+
 		test("is not shown when a queue read lands between gjc's echo and its queueing", async () => {
 			// The fake, like gjc, queues the prompt only after echoing it (here 400ms later, see fake-acp-agent.ts).
 			const { client, sid, users } = await startTerminalTurn();
@@ -1291,6 +1353,49 @@ describe("sessions over the bridge", () => {
 			expect(again.turnId).not.toBe(turnId);
 			const next = await client.waitFor(e => turnEnd(sid)(e) && e.p.update !== end, 3000);
 			expect(next.p.update).toEqual({ sessionUpdate: TURN_END, stopReason: "end_turn", turnId: again.turnId });
+		});
+
+		test("a phone prompt gjc refused before running it goes back to the phone with the error, and the chat goes on", async () => {
+			// Measured 2026-12-03 on gjc 0.22.3 with a TUI host: a prompt sent while the host compacted failed as busy, one
+			// sent behind a run that outlasted gjc's 30s wait as "Prompt submission failed."; neither reached the session.
+			const bridge = await useBridge();
+			const { client } = await bridge.pairedClient();
+			const sid = (await client.request("session.new", {})).sessionId;
+			const seen = new Set<unknown>();
+			const nextEnd = async () => {
+				const end = (await client.waitFor(e => turnEnd(sid)(e) && !seen.has(e.p.update), 3000)).p.update;
+				seen.add(end);
+				return end;
+			};
+			const busy = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "compacting 보이냐" }] });
+			expect(await nextEnd()).toEqual({
+				sessionUpdate: TURN_END,
+				stopReason: "error",
+				error: "Internal error: Cannot submit work while compact is in progress.",
+				undelivered: true,
+				turnId: busy.turnId,
+			});
+			const behind = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "behind 보이냐" }] });
+			expect(await nextEnd()).toEqual({
+				sessionUpdate: TURN_END,
+				stopReason: "error",
+				error: "Internal error: Prompt submission failed.",
+				undelivered: true,
+				turnId: behind.turnId,
+			});
+			const noauth = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "noauth 보이냐" }] });
+			expect(await nextEnd()).toEqual({
+				sessionUpdate: TURN_END,
+				stopReason: "error",
+				error: 'Authentication required: Model preset "claude-mythos" has no usable provider credentials.',
+				undelivered: true,
+				turnId: noauth.turnId,
+			});
+			// A turn that failed after the agent had started answering did reach the model: not handed back.
+			const died = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "died 보이냐" }] });
+			expect(await nextEnd()).toEqual({ sessionUpdate: TURN_END, stopReason: "error", error: "Internal error: Prompt submission failed.", turnId: died.turnId });
+			const again = await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "다시 됐나" }] });
+			expect(await nextEnd()).toEqual({ sessionUpdate: TURN_END, stopReason: "end_turn", turnId: again.turnId });
 		});
 
 		test("stops as before in a session gjc ACP hosts itself: no terminal to point at", async () => {

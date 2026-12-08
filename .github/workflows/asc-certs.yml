@@ -1,8 +1,9 @@
 name: asc-certs
 
 # Lists the team's certificates, or revokes development certificates by id after review of the list
-# (tools/asc_certs.py, #134). revoke refuses the whole request if any id is not a development certificate
-# or a hand-made profile (such as OTA) uses it.
+# (tools/asc_certs.py, #134). revoke fails closed if vars.ASC_PROTECTED_CERT_IDS is unset, and refuses the
+# whole request if any id is not a development certificate, is in ASC_PROTECTED_CERT_IDS, or a hand-made
+# profile (such as OTA) uses it.
 on:
   workflow_dispatch:
     inputs:
@@ -48,13 +49,17 @@ jobs:
         env:
           ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PROTECTED_CERT_IDS: ${{ vars.ASC_PROTECTED_CERT_IDS }}
           COMMAND: ${{ inputs.command }}
           IDS: ${{ inputs.ids }}
         run: |
-          args=()
+          args=(--protect-cert-id "$ASC_PROTECTED_CERT_IDS")
           if [ "$COMMAND" = revoke ]; then
-            for id in $IDS; do args+=(--id "$id"); done
-            [ ${#args[@]} -gt 0 ] || { echo "revoke needs ids"; exit 1; }
+            count=0
+            set -f
+            for id in ${IDS//,/ }; do args+=(--id "$id"); count=$((count + 1)); done
+            set +f
+            [ "$count" -gt 0 ] || { echo "revoke needs ids"; exit 1; }
           fi
           python3 asc_certs.py --key-id "$ASC_KEY_ID" --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" \
             --issuer "$ASC_ISSUER_ID" "$COMMAND" "${args[@]}"

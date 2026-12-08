@@ -146,6 +146,7 @@ GCM nonce = 0x00000000 ‖ 카운터,  AAD = "gjcm1"
 | 추론 강도 변경은 SDK `thinking.set` | gjc `session/set_config_option`은 모델 카탈로그(약 1,080개)를 세 번 다시 만들어 4.1초가 걸렸고, `thinking.set`은 13~24ms였습니다. 모델 변경은 선택지가 모델에 따라 바뀌므로 느린 경로를 유지합니다. |
 | 끼어들기를 브리지에서 조립 | gjc `turn.abort`는 ACP에서 `uncertain_after_send`를 내고 약 80초 멈췄고, `turn.abort_and_prompt`는 출력이 없었으며, 단순 취소는 대기 지시를 잃었습니다. |
 | 세션 목록은 저장된 트랜스크립트에서 생성 | ACP `session/list`는 브로커 색인(30일 보존)에서 나오므로 저장된 대화가 많이 빠집니다. 실측: 859개 중 837개, 0.19.3에서는 214개 중 181개. |
+| 비영속 임시 세션(`#24`) | `gjc` ACP `initialize`의 `_meta.gjc.ephemeralSessions === true`를 `host.info.ephemeralSessions`로 광고하고, 요청 시 tmux를 건너뛰고 `session/new`에 `_meta.gjc.ephemeral: true`를 전달합니다. 미지원 호스트·브로커는 영속 폴백 없이 `ephemeral_unsupported`로 거부하고, `session.list`·`permission.list`·위젯·로컬 캐시·OS 알림에서 임시 세션을 제외합니다. ACP 종료나 `ephemeral_session_unrecoverable`·브리지 재시작 뒤에는 `session/load`를 부르지 않고 `ephemeral_session_unrecoverable`(-32022)로 닫으며, `session.fork`·`session.export_html`은 `ephemeral_operation_unsupported`로 거부합니다. |
 | **iOS는 Swift 유지, Android는 Kotlin으로 별도 구현** | 아래 표 참고 |
 
 ### Swift 유지 vs 공통 코드 재작성 (2026-10-23 결정)

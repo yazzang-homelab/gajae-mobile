@@ -273,4 +273,21 @@ class LanguageTest {
         assertEquals("会话", byId.getValue("root").displayLabel)
         assertEquals("会话", byId.getValue("unlisted").displayLabel)
     }
+
+    @Test
+    fun ephemeralRemoteErrorCodesLocalizeInAllLanguages() {
+        val codes = listOf("ephemeral_unsupported", "ephemeral_session_unrecoverable", "ephemeral_operation_unsupported")
+        for (code in codes) {
+            val err = BridgeException.Remote(-32020, "raw-$code", code)
+            L10n.language = AppLanguage.KOREAN
+            val ko = err.message
+            L10n.language = AppLanguage.ENGLISH
+            val en = err.message
+            L10n.language = AppLanguage.CHINESE
+            val zh = err.message
+            assertTrue("ko for $code: $ko", ko != "raw-$code" && ko.isNotBlank())
+            assertTrue("en for $code: $en", en != "raw-$code" && en != ko)
+            assertTrue("zh for $code: $zh", zh != "raw-$code" && zh != ko && zh != en)
+        }
+    }
 }

@@ -259,4 +259,24 @@ describe("review demo host", () => {
 		await expect(client.request("sdk.control", { sessionId: sid, op: "turn.btw", input: { question: " " } })).rejects.toThrow("non-empty");
 		expect(updates(client, sid, "agent_message_chunk")).toHaveLength(0);
 	});
+
+	test("ephemeral sessions work on the demo host without writing a transcript or appearing in session.list", async () => {
+		const b = await demoBridge();
+		const { client } = await b.pairedClient();
+		expect((await client.request("host.info")).ephemeralSessions).toBe(true);
+		const created = await client.request("session.new", { ephemeral: true });
+		expect(created.ephemeral).toBe(true);
+		const sid = created.sessionId;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "안녕 임시 채팅" }] });
+		await client.waitFor(() => updates(client, sid, TURN_END).length >= 1);
+		expect((await client.request("session.list", {})).sessions).toEqual([]);
+		const demoDir = path.join(b.home, "agent", "sessions", "demo");
+		expect(fs.readdirSync(demoDir).filter(f => f.includes(sid))).toEqual([]);
+		await expect(client.request("session.fork", { sessionId: sid })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_operation_unsupported" },
+		});
+		expect(await client.request("session.delete", { sessionId: sid })).toEqual({ ok: true });
+		client.close();
+	});
 });

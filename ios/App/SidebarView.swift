@@ -131,13 +131,46 @@ struct SidebarView: View {
             Section("승인 대기") {
                 ForEach(connection.permissions) { request in
                     Button {
-                        if let session = connection.sessions.first(where: { $0.sessionId == request.sessionId }) {
-                            onSelect(connection.chat(for: session))
+                        if let target = connection.chatForPermission(sessionId: request.sessionId) {
+                            onSelect(target)
                         }
                     } label: {
                         Label(request.title, systemImage: "hand.raised.fill").foregroundStyle(Palette.strawGold)
                     }
                     .listRowBackground(Palette.shell)
+                }
+            }
+        }
+        if !connection.ephemeralChats.isEmpty {
+            Section("임시 채팅 (저장 안 됨)") {
+                ForEach(connection.ephemeralChats) { chat in
+                    Button { onSelect(chat) } label: {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(chat.title).foregroundStyle(Palette.strawGold).lineLimit(1)
+                                Text(displayPath(chat.cwd)).font(.caption2.monospaced()).foregroundStyle(Palette.muted).lineLimit(1)
+                            }
+                            Spacer()
+                            if chat.running {
+                                Image(systemName: "circle.dotted.circle").foregroundStyle(Palette.visorGreen)
+                                    .symbolEffect(.pulse)
+                                    .accessibilityLabel("실행 중")
+                            }
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .listRowBackground(chat.sessionId == connection.activeChat?.sessionId ? Palette.shellLine : Palette.shell)
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                        Button(role: .destructive) {
+                            Task {
+                                do { try await connection.delete(sessionId: chat.sessionId) }
+                                catch { self.error = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription }
+                            }
+                        } label: { Label("종료", systemImage: "xmark.circle") }
+                        .disabled(chat.running)
+                    }
                 }
             }
         }

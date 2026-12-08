@@ -126,6 +126,8 @@ export interface PendingPermission {
 	hostAsk?: boolean;
 	/** Shown from a tmux session's approval channel rather than asked over ACP (see `SessionHub.#enableChannel`). */
 	fromChannel?: boolean;
+	/** True when the permission belongs to an in-memory ephemeral session (excluded from widgets/notifications). */
+	ephemeral?: boolean;
 }
 
 interface SessionState {
@@ -232,6 +234,12 @@ interface SessionState {
 	 * was gone, and their later live updates hide that from `afterSeq`, so their next open gets a full snapshot.
 	 */
 	resync: Set<string>;
+	/** In-memory temporary session (`_meta.gjc.ephemeral: true`, #24): excluded from saved listings and cannot reload/fork. */
+	ephemeral?: boolean;
+	/** Set once an ephemeral session loses its ACP process or reports `ephemeral_session_unrecoverable`. */
+	unrecoverable?: boolean;
+	/** Paired device key (or client id) that created an ephemeral session: scopes live status/permission events. */
+	ownerDevice?: string;
 }
 
 export interface SessionStatus {
@@ -241,6 +249,8 @@ export interface SessionStatus {
 	tokensPerSecond?: number;
 	/** gjc's waiting steers and follow-ups, read once a second while the session works; empty when idle. */
 	queued: QueuedMessage[];
+	/** True for an in-memory ephemeral session so phones skip OS notifications and widget caching. */
+	ephemeral?: boolean;
 }
 
 /** A tmux session's permission approval channel as the bridge follows it (see `SessionHub.#enableChannel`). */
@@ -384,6 +394,8 @@ export interface OpenSnapshot {
 	updates: BufferedUpdate[];
 	permissions: Array<Omit<PendingPermission, "resolve">>;
 	permissionMode: PermissionMode;
+	/** True when this session is an in-memory ephemeral session (no saved gjc transcript). */
+	ephemeral?: boolean;
 }
 
 export class SessionHub {
@@ -396,6 +408,8 @@ export class SessionHub {
 	#launcher?: { file: string; stamp: string | undefined };
 	#starting?: Promise<AcpProcess>;
 	#agentInfo: unknown;
+	/** Whether the running gjc ACP process advertised `_meta.gjc.ephemeralSessions === true` on `initialize`. */
+	#ephemeralSessions = false;
 	#sessions = new Map<string, SessionState>();
 	#permissions = new Map<string, PendingPermission>();
 	#clients = new Map<string, { client: HubClient; sessions: Set<string> }>();
@@ -456,6 +470,7 @@ export class SessionHub {
 				clientInfo: { name: "gjc-mobile-bridge", version: this.#options.version },
 			});
 			this.#agentInfo = init.agentInfo;
+			this.#ephemeralSessions = init?._meta?.gjc?.ephemeralSessions === true;
 			this.#acp = acp;
 			this.#launcher = launcher;
 			this.#restartDelayMs = 0;
@@ -482,10 +497,18 @@ export class SessionHub {
 			this.#permissions.delete(permission.requestId);
 			if (permission.fromChannel) this.#broadcastAll("permission.resolved", { requestId: permission.requestId, sessionId: permission.sessionId });
 		}
+		this.#ephemeralSessions = false;
 		for (const state of this.#sessions.values()) {
 			state.loaded = false;
 			state.channel = undefined;
-			if (state.running) {
+			if (state.ephemeral) {
+				state.unrecoverable = true;
+				const wasRunning = state.running;
+				state.running = false;
+				if (wasRunning || this.#hasSubscribers(state.sessionId)) {
+					this.#append(state, { sessionUpdate: AGENT_EXIT, code, stderrTail: acp.stderrTail.slice(-2000), ephemeralUnrecoverable: true });
+				}
+			} else if (state.running) {
 				state.running = false;
 				state.phoneTurnCut = state.inTmux;
 				this.#append(state, { sessionUpdate: AGENT_EXIT, code, stderrTail: acp.stderrTail.slice(-2000) });
@@ -848,6 +871,8 @@ export class SessionHub {
 	async #onRequest(method: string, params: any): Promise<unknown> {
 		if (method !== "session/request_permission") throw new AcpError(-32601, `Method not supported by gjc-mobile bridge: ${method}`);
 		const requestId = `perm-${this.#nextPermission++}`;
+		const state = this.#sessions.get(params.sessionId);
+		const ephemeral = state?.ephemeral === true;
 		const outcome = await new Promise<PermissionOutcome>(resolve => {
 			const pending: PendingPermission = {
 				requestId,
@@ -855,12 +880,13 @@ export class SessionHub {
 				toolCall: params.toolCall,
 				options: params.options ?? [],
 				resolve,
+				...(ephemeral ? { ephemeral: true } : {}),
 			};
 			this.#permissions.set(requestId, pending);
-			this.#broadcastAll("permission.request", publicPermission(pending));
+			this.#broadcastSession(state, "permission.request", publicPermission(pending));
 		});
 		this.#permissions.delete(requestId);
-		this.#broadcastAll("permission.resolved", { requestId, sessionId: params.sessionId });
+		this.#broadcastSession(state, "permission.resolved", { requestId, sessionId: params.sessionId });
 		if (this.#recyclePending) setTimeout(() => this.#maybeRecycle(), 0);
 		return { outcome };
 	}
@@ -965,7 +991,7 @@ export class SessionHub {
 	}
 
 	#publishStatus(state: SessionState): void {
-		this.#broadcastAll("session.status", sessionStatus(state));
+		this.#broadcastSession(state, "session.status", sessionStatus(state));
 	}
 
 	/**
@@ -1014,7 +1040,7 @@ export class SessionHub {
 	 * over ACP and are skipped. `final` runs once the turn goes idle and fails asks left without an answer.
 	 */
 	#sampleHostAsks(state: SessionState, final = false): void {
-		if (!state.loaded) return;
+		if (!state.loaded || state.ephemeral) return;
 		if (final ? state.hostAsks.size === 0 : state.running || !state.hostRunning) return;
 		const file = state.hostAskScan?.file ?? this.#saved.transcript(state.sessionId);
 		if (!file) return;
@@ -1178,6 +1204,21 @@ export class SessionHub {
 		for (const { client } of this.#clients.values()) client.deliver(event, payload);
 	}
 
+	/** Broadcasts to every phone for persistent sessions, or only the owning device / subscribers for ephemeral sessions. */
+	#broadcastSession(state: SessionState | undefined, event: string, payload: unknown): void {
+		if (!state?.ephemeral) return this.#broadcastAll(event, payload);
+		for (const { client, sessions } of this.#clients.values()) {
+			if (sessions.has(state.sessionId) || (state.ownerDevice !== undefined && (client.device ?? client.id) === state.ownerDevice)) {
+				client.deliver(event, payload);
+			}
+		}
+	}
+
+	#hasSubscribers(sessionId: string): boolean {
+		for (const { sessions } of this.#clients.values()) if (sessions.has(sessionId)) return true;
+		return false;
+	}
+
 	// ── phone-facing operations ──────────────────────────────────────────────
 
 	async hostInfo() {
@@ -1187,6 +1228,7 @@ export class SessionHub {
 			agentInfo: this.#agentInfo,
 			defaultCwd: this.#options.defaultCwd,
 			bridgeVersion: this.#options.version,
+			ephemeralSessions: this.#ephemeralSessions,
 		};
 	}
 
@@ -1200,6 +1242,7 @@ export class SessionHub {
 			: [...this.#sessions.values()].filter(
 					s =>
 						s.loaded &&
+						!s.ephemeral &&
 						!listed.has(s.sessionId) &&
 						(!params.cwd || s.cwd === params.cwd) &&
 						(!needle || `${s.cwd}\n${s.sessionId}`.toLowerCase().includes(needle)),
@@ -1220,11 +1263,34 @@ export class SessionHub {
 		return { sessions, ...(page.nextCursor ? { nextCursor: page.nextCursor } : {}) };
 	}
 
-	async newSession(clientId: string, params: { cwd?: string }): Promise<OpenSnapshot> {
+	async newSession(clientId: string, params: { cwd?: string; ephemeral?: boolean }): Promise<OpenSnapshot> {
+		if (params.ephemeral !== undefined && typeof params.ephemeral !== "boolean") {
+			throw new AcpError(-32602, "ephemeral must be a boolean", { code: "invalid_input" });
+		}
+		const ephemeral = params.ephemeral === true;
 		const acp = await this.agent();
 		const cwd = params.cwd || this.#options.defaultCwd;
 		// gjc answers a missing cwd with "Lifecycle worktree does not exist" after spawning a session host.
 		if (!isDirectory(cwd)) throw new AcpError(-32602, `호스트에 작업 디렉터리가 없습니다: ${cwd}`);
+		if (ephemeral) {
+			// Upstream gjc contract (#7619): require initialize _meta.gjc.ephemeralSessions === true and bypass tmux.
+			if (!this.#ephemeralSessions) throw ephemeralUnsupported();
+			let result: any;
+			try {
+				result = await acp.request("session/new", { cwd, mcpServers: [], _meta: { gjc: { ephemeral: true } } });
+			} catch (error) {
+				if (errorCode(error) === "ephemeral_unsupported") throw ephemeralUnsupported();
+				throw error;
+			}
+			const state = this.#stateFor(result.sessionId, cwd);
+			state.ephemeral = true;
+			state.unrecoverable = false;
+			state.ownerDevice = this.#clients.get(clientId)?.client.device ?? clientId;
+			state.loaded = true;
+			state.phoneTurnCut = false;
+			state.configOptions = supportedConfigOptions(result.configOptions ?? state.configOptions);
+			return this.#subscribe(clientId, state, 0);
+		}
 		const tmuxSkipped = this.#tmux && (await this.#tmux.unavailable());
 		if (tmuxSkipped) this.#options.log?.(`tmux skipped (opening over ACP): ${tmuxSkipped.slice(0, 200)}`);
 		if (this.#tmux && !tmuxSkipped) {
@@ -1276,11 +1342,19 @@ export class SessionHub {
 		}
 	}
 
-	async openSession(clientId: string, params: { sessionId: string; cwd?: string; afterSeq?: number }): Promise<OpenSnapshot> {
+	async openSession(clientId: string, params: { sessionId: string; cwd?: string; afterSeq?: number; ephemeral?: boolean }): Promise<OpenSnapshot> {
+		if (params.ephemeral !== undefined && typeof params.ephemeral !== "boolean") {
+			throw new AcpError(-32602, "ephemeral must be a boolean", { code: "invalid_input" });
+		}
+		const existing = this.#sessions.get(params.sessionId);
+		if (existing?.unrecoverable || ((existing?.ephemeral || params.ephemeral === true) && !existing?.loaded)) {
+			throw ephemeralUnrecoverable();
+		}
 		const state = this.#stateFor(params.sessionId, params.cwd ?? this.#saved.find(params.sessionId)?.cwd);
 		// A turn being released (`#releaseTurn`) reloads the session itself.
 		await state.releasing?.catch(() => {});
 		if (!state.loaded) {
+			if (state.ephemeral || state.unrecoverable) throw ephemeralUnrecoverable();
 			// The opener gets the replay as its snapshot; other phones showing the chat must not get it appended again.
 			await this.#load(state);
 			return this.#subscribe(clientId, state, 0, true);
@@ -1343,6 +1417,7 @@ export class SessionHub {
 
 	/** Copies a saved session into a new one and opens it (gjc replays the copied history on load). */
 	async forkSession(clientId: string, params: { sessionId: string; cwd?: string }): Promise<OpenSnapshot> {
+		if (this.#sessions.get(params.sessionId)?.ephemeral) throw ephemeralOperationUnsupported("포크");
 		const acp = await this.agent();
 		const cwd = params.cwd ?? this.#sessions.get(params.sessionId)?.cwd ?? this.#saved.find(params.sessionId)?.cwd;
 		if (!cwd) throw new AcpError(-32002, `Unknown session ${params.sessionId}`);
@@ -1360,6 +1435,26 @@ export class SessionHub {
 	async deleteSession(params: { sessionId: string }): Promise<{ ok: true }> {
 		const state = this.#sessions.get(params.sessionId);
 		if (state?.running) throw new AcpError(-32003, "Stop the running turn before deleting the session");
+		if (state?.ephemeral) {
+			for (const permission of [...this.#permissions.values()]) {
+				if (permission.sessionId !== params.sessionId) continue;
+				this.#permissions.delete(permission.requestId);
+				permission.resolve({ outcome: "cancelled" });
+				this.#broadcastSession(state, "permission.resolved", { requestId: permission.requestId, sessionId: params.sessionId });
+			}
+			if (state.loaded && !state.unrecoverable) {
+				const acp = await this.agent();
+				try {
+					await acp.request("session/delete", { sessionId: params.sessionId });
+				} catch (error) {
+					const code = errorCode(error);
+					if (code !== "not_found" && code !== "ephemeral_session_unrecoverable") throw error;
+				}
+			}
+			this.#sessions.delete(params.sessionId);
+			for (const { sessions } of this.#clients.values()) sessions.delete(params.sessionId);
+			return { ok: true };
+		}
 		const acp = await this.agent();
 		const attachedBefore = state?.loaded === true;
 		if (!state?.loaded) {
@@ -1445,6 +1540,7 @@ export class SessionHub {
 			updates: reset ? state.buffer.slice() : state.buffer.filter(u => u.seq > afterSeq),
 			permissions: [...this.#permissions.values()].filter(p => p.sessionId === state.sessionId).map(publicPermission),
 			permissionMode: shownPermissionMode(state),
+			...(state.ephemeral ? { ephemeral: true } : {}),
 		};
 	}
 
@@ -1457,6 +1553,7 @@ export class SessionHub {
 		const mode = PERMISSION_MODES.find(m => m === params.mode);
 		if (!mode) throw new AcpError(-32602, `permission mode must be one of ${PERMISSION_MODES.join(", ")}`);
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		if (mode === "prompt" && state.inTmux && !state.channel) {
 			await this.#enableChannel(state);
@@ -1485,9 +1582,24 @@ export class SessionHub {
 	}
 
 	async #applyPermissionMode(acp: AcpProcess, sessionId: string, mode: PermissionMode, state?: SessionState): Promise<void> {
-		const response = await acp.request("_gjc/sdk/control", { sessionId, operation: "permission_mode.set", input: { mode } });
+		let response: any;
+		try {
+			response = await acp.request("_gjc/sdk/control", { sessionId, operation: "permission_mode.set", input: { mode } });
+		} catch (error) {
+			if (state?.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
+				state.loaded = false;
+				state.unrecoverable = true;
+				throw ephemeralUnrecoverable();
+			}
+			throw error;
+		}
 		if (response?.ok !== false) return;
 		const message = String(response.error?.message ?? "permission_mode.set failed");
+		if (state?.ephemeral && (response.error?.code === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
+			state.loaded = false;
+			state.unrecoverable = true;
+			throw ephemeralUnrecoverable();
+		}
 		if (state && message.includes(STALE_ATTACHMENT)) {
 			state.loaded = false;
 			throw new AcpError(-32002, "Session is not open; call session.open first", { code: "session_reload_required" });
@@ -1496,11 +1608,12 @@ export class SessionHub {
 	}
 
 	async prompt(params: { sessionId: string; prompt: unknown[] }, interrupting = false): Promise<{ accepted: true; turnId: string }> {
-		const acp = await this.agent();
 		const state = this.#sessions.get(params.sessionId);
 		// A released turn ends before its session is loaded again; the phone may already send the next message.
 		await state?.releasing?.catch(() => {});
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
+		const acp = await this.agent();
 		if (state.running || (state.interrupting && !interrupting))
 			throw new AcpError(-32003, "A turn is already running in this session");
 		if (!Array.isArray(params.prompt) || params.prompt.length === 0) throw new AcpError(-32602, "prompt must be a non-empty block array");
@@ -1539,6 +1652,17 @@ export class SessionHub {
 				// "Prompt submission failed."), so it is not shown as said.
 				state.echoHold = undefined;
 				const message = String(error?.message ?? error);
+				if (state.ephemeral && (errorCode(error) === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
+					state.loaded = false;
+					state.unrecoverable = true;
+					this.#endTurn(state, {
+						sessionUpdate: TURN_END,
+						stopReason: "error",
+						error: ephemeralUnrecoverable().message,
+						code: "ephemeral_session_unrecoverable",
+					});
+					return;
+				}
 				if (message.includes(STALE_ATTACHMENT)) state.loaded = false;
 				// A stop, not a failure; `undelivered` tells the phone that sent it to put the message back in its composer.
 				if (message.includes(PREFLIGHT_CANCELLED)) this.#endTurn(state, { sessionUpdate: TURN_END, stopReason: "cancelled", undelivered: true });
@@ -1591,6 +1715,7 @@ export class SessionHub {
 	 */
 	async cancel(params: { sessionId: string }): Promise<{ ok: true }> {
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (state?.releasing) {
 			await state.releasing;
 			return { ok: true };
@@ -1738,6 +1863,7 @@ export class SessionHub {
 	 */
 	async interrupt(params: { sessionId: string }): Promise<{ accepted: true; text: string }> {
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		const steers = await this.#queuedSteers(params.sessionId);
 		if (steers.length === 0) throw noPendingSteer();
@@ -1814,6 +1940,7 @@ export class SessionHub {
 
 	async setConfig(params: { sessionId: string; configId: string; value: string | boolean }) {
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		// A restarted ACP process (gjc build switch, crash) knows no session until session/load and answers
 		// "Unknown session" (-32603); -32002 makes the phone reopen the session and retry.
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
@@ -1823,7 +1950,17 @@ export class SessionHub {
 			typeof params.value === "boolean"
 				? { sessionId: params.sessionId, configId: params.configId, type: "boolean", value: params.value }
 				: { sessionId: params.sessionId, configId: params.configId, value: params.value };
-		const result = await acp.request("session/set_config_option", body);
+		let result: any;
+		try {
+			result = await acp.request("session/set_config_option", body);
+		} catch (error) {
+			if (state.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
+				state.loaded = false;
+				state.unrecoverable = true;
+				throw ephemeralUnrecoverable();
+			}
+			throw error;
+		}
 		const configOptions = Array.isArray(result?.configOptions) ? supportedConfigOptions(result.configOptions) : undefined;
 		if (configOptions) state.configOptions = configOptions;
 		return { configOptions: configOptions ?? state.configOptions };
@@ -1909,6 +2046,7 @@ export class SessionHub {
 	/** The requested session if it is idle, otherwise another open idle session; fails fast when every one is busy. */
 	#idleCarrier(sessionId: string): string {
 		const own = this.#sessions.get(sessionId);
+		if (own?.unrecoverable || (own?.ephemeral && !own.loaded)) throw ephemeralUnrecoverable();
 		if (!own?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		if (!isActive(own)) return sessionId;
 		for (const state of this.#sessions.values()) {
@@ -1937,7 +2075,12 @@ export class SessionHub {
 		const allowed = params.kind === "query" ? SDK_QUERIES : params.kind === "control" ? SDK_CONTROLS : undefined;
 		if (!params.internal && !allowed?.has(params.op)) throw new AcpError(-32601, `sdk ${params.kind} ${params.op} is not exposed to the phone`);
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
+		if (state.ephemeral && !params.internal && params.kind === "control") {
+			if (params.op === "session.export_html") throw ephemeralOperationUnsupported("HTML 내보내기");
+			if (params.op === "session.rename") throw ephemeralOperationUnsupported("이름 변경");
+		}
 		const acp = await this.agent();
 		if (params.kind === "control" && params.op === "turn.btw") return { result: await this.#sideQuestion(acp, state, params.input ?? {}) };
 		const response = await this.#sdkRequest(acp, state, params.kind, params.op, params.input ?? {}, params.confirm);
@@ -1995,18 +2138,33 @@ export class SessionHub {
 		input: Record<string, unknown>,
 		confirm?: boolean,
 	): Promise<any> {
-		const response =
-			kind === "query"
-				? await acp.request("_gjc/sdk/query", { sessionId: state.sessionId, query: op, input })
-				: await acp.request("_gjc/sdk/control", {
-						sessionId: state.sessionId,
-						operation: op,
-						input,
-						...(confirm ? { confirm: true } : {}),
-					});
+		let response: any;
+		try {
+			response =
+				kind === "query"
+					? await acp.request("_gjc/sdk/query", { sessionId: state.sessionId, query: op, input })
+					: await acp.request("_gjc/sdk/control", {
+							sessionId: state.sessionId,
+							operation: op,
+							input,
+							...(confirm ? { confirm: true } : {}),
+						});
+		} catch (error) {
+			if (state.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
+				state.loaded = false;
+				state.unrecoverable = true;
+				throw ephemeralUnrecoverable();
+			}
+			throw error;
+		}
 		if (response?.ok === false) {
 			const error = response.error ?? {};
 			const message = String(error.message ?? "sdk operation failed");
+			if (state.ephemeral && (error.code === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
+				state.loaded = false;
+				state.unrecoverable = true;
+				throw ephemeralUnrecoverable();
+			}
 			if (message.includes(STALE_ATTACHMENT)) {
 				// gjc re-attached the session elsewhere (its session host restarted or a terminal took it over);
 				// this ACP process's attachment is dead until session/load. Make the phone reopen it.
@@ -2039,7 +2197,9 @@ export class SessionHub {
 	}
 
 	pendingPermissions() {
-		return [...this.#permissions.values()].map(publicPermission);
+		// Ephemeral sessions are excluded from global listings (used by background widgets and reconnect polling);
+		// an open ephemeral chat still receives its own pending requests via `session.open` snapshot and live events.
+		return [...this.#permissions.values()].filter(p => !p.ephemeral).map(publicPermission);
 	}
 }
 
@@ -2117,7 +2277,13 @@ function activeModelProfile(config: AgentConfig): string | undefined {
 }
 
 function publicPermission(p: PendingPermission): Omit<PendingPermission, "resolve"> {
-	return { requestId: p.requestId, sessionId: p.sessionId, toolCall: p.toolCall, options: p.options };
+	return {
+		requestId: p.requestId,
+		sessionId: p.sessionId,
+		toolCall: p.toolCall,
+		options: p.options,
+		...(p.ephemeral ? { ephemeral: true } : {}),
+	};
 }
 
 /** gjc's `btw.ask` question limit (BTW_MAX_QUESTION_UTF8_BYTES). */
@@ -2264,6 +2430,18 @@ function terminalSession(): AcpError {
 	return new AcpError(-32004, "PC 터미널(gjc TUI)에서 열려 있는 세션입니다. 그 창에서 /session delete로 지우거나, 창을 닫은 뒤 다시 지우세요.", { code: "terminal_session" });
 }
 
+function ephemeralUnsupported(): AcpError {
+	return new AcpError(-32020, "이 호스트의 gjc는 임시 세션을 지원하지 않습니다. gjc를 최신 버전으로 업데이트하세요.", { code: "ephemeral_unsupported" });
+}
+
+function ephemeralUnrecoverable(): AcpError {
+	return new AcpError(-32022, "임시 세션이 종료되어 복구할 수 없습니다. 새 채팅을 시작하세요.", { code: "ephemeral_session_unrecoverable" });
+}
+
+function ephemeralOperationUnsupported(action: string): AcpError {
+	return new AcpError(-32020, `임시 세션은 저장된 기록이 없어 ${action}을(를) 지원하지 않습니다.`, { code: "ephemeral_operation_unsupported" });
+}
+
 /**
  * Whether a failed `session/prompt` is one gjc never ran: refused as busy, or a failed submission with nothing from the
  * agent since the prompt went in (a turn that died midway has said or done something by then).
@@ -2298,6 +2476,7 @@ function sessionStatus(state: SessionState): SessionStatus {
 		running: isActive(state),
 		...(tokensPerSecond === undefined ? {} : { tokensPerSecond }),
 		queued: state.queued,
+		...(state.ephemeral ? { ephemeral: true } : {}),
 	};
 }
 

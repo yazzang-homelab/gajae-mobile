@@ -1936,3 +1936,181 @@ describe("attachments", () => {
 		expect(fs.readdirSync(`${bridge.state.uploadsDir}/${sid}`)).toEqual([]);
 	});
 });
+
+
+describe("ephemeral sessions (#24)", () => {
+	test("ephemeral session supports multi-turn and permissions while staying out of saved lists, disk transcripts and permission.list", async () => {
+		const bridge = await useBridge();
+		const { client, identity } = await bridge.pairedClient("owner-phone");
+		const { client: bystander } = await bridge.pairedClient("other-phone");
+		expect((await client.request("host.info")).ephemeralSessions).toBe(true);
+
+		const normal = await client.request("session.new", {});
+		expect(normal.ephemeral).toBeUndefined();
+		await client.request("session.prompt", { sessionId: normal.sessionId, prompt: [{ type: "text", text: "persist me" }] });
+		await client.waitFor(turnEnd(normal.sessionId));
+
+		const eph = await client.request("session.new", { ephemeral: true });
+		expect(eph.ephemeral).toBe(true);
+		const sid = eph.sessionId;
+
+		// Multi-turn conversation works and never appears in session.list or disk transcripts.
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "first turn" }] });
+		await client.waitFor(turnEnd(sid));
+		const secondStart = client.events.length;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "second turn" }] });
+		await client.waitFor(e => turnEnd(sid)(e) && client.events.indexOf(e) >= secondStart);
+
+		const listed = await client.request("session.list", {});
+		expect(listed.sessions.map((s: any) => s.sessionId)).toEqual([normal.sessionId]);
+		const transcriptDir = path.join(bridge.home, "agent", "sessions", "v2-fake");
+		const files = fs.existsSync(transcriptDir) ? fs.readdirSync(transcriptDir) : [];
+		expect(files.some(f => f.includes(normal.sessionId))).toBe(true);
+		expect(files.some(f => f.includes(sid))).toBe(false);
+
+		// Status events carry ephemeral: true so phones skip OS notifications and widgets.
+		const ephStatuses = client.events.filter(e => e.ev === "session.status" && e.p.sessionId === sid);
+		expect(ephStatuses.length).toBeGreaterThan(0);
+		expect(ephStatuses.every(e => e.p.ephemeral === true)).toBe(true);
+
+		// Permission prompt works in-chat, carries ephemeral: true, and is excluded from global permission.list (widgets).
+		const permStart = client.events.length;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "run tool" }] });
+		const perm = await client.waitFor(e => e.ev === "permission.request" && e.p.sessionId === sid && client.events.indexOf(e) >= permStart);
+		expect(perm.p.ephemeral).toBe(true);
+		expect((await client.request("permission.list", {})).requests).toEqual([]);
+		// Another paired device never sees owner-phone's ephemeral session in lists or live events.
+		expect((await bystander.request("session.list", {})).sessions.map((s: any) => s.sessionId)).toEqual([normal.sessionId]);
+		expect((await bystander.request("permission.list", {})).requests).toEqual([]);
+		expect(bystander.events.some(e => e.p?.sessionId === sid)).toBe(false);
+
+		// Phone reconnect while bridge & ACP stay alive replays in-memory history and pending permissions without session/load.
+		const lastSeq = Math.max(...client.events.filter(e => e.ev === "session.update" && e.p.sessionId === sid).map(e => e.p.seq));
+		client.close();
+		const reconnected = await BridgeClient.connect(bridge.endpoint, identity);
+		const snap = await reconnected.request("session.open", { sessionId: sid, afterSeq: lastSeq, ephemeral: true });
+		expect(snap.ephemeral).toBe(true);
+		expect(snap.reset).toBe(false);
+		expect(snap.permissions).toHaveLength(1);
+		expect(snap.permissions[0].ephemeral).toBe(true);
+		await reconnected.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" });
+		await reconnected.waitFor(turnEnd(sid));
+
+		// Fork, host HTML export and non-boolean ephemeral flags are refused cleanly.
+		await expect(reconnected.request("session.fork", { sessionId: sid })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_operation_unsupported" },
+		});
+		await expect(reconnected.request("sdk.control", { sessionId: sid, op: "session.export_html" })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_operation_unsupported" },
+		});
+		await expect(reconnected.request("sdk.control", { sessionId: sid, op: "session.rename", input: { name: "x" } })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_operation_unsupported" },
+		});
+		await expect(reconnected.request("session.new", { ephemeral: "yes" })).rejects.toMatchObject({
+			code: -32602,
+			data: { code: "invalid_input" },
+		});
+
+		// Delete cleans up the ephemeral session; reopening afterward fails closed as unrecoverable.
+		expect(await reconnected.request("session.delete", { sessionId: sid })).toEqual({ ok: true });
+		await expect(reconnected.request("session.open", { sessionId: sid, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		reconnected.close();
+		bystander.close();
+	});
+
+	test("unsupported gjc or broker fails closed with ephemeral_unsupported without creating a persistent session", async () => {
+		const unsupported = await useBridge({ FAKE_EPHEMERAL_UNSUPPORTED: "1" });
+		const { client } = await unsupported.pairedClient();
+		expect((await client.request("host.info")).ephemeralSessions).toBe(false);
+		await expect(client.request("session.new", { ephemeral: true })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_unsupported" },
+		});
+		expect((await client.request("session.list", {})).sessions).toEqual([]);
+		// Ordinary persistent creation still works.
+		const normal = await client.request("session.new", {});
+		expect(normal.ephemeral).toBeUndefined();
+		client.close();
+
+		const brokerRefused = await useBridge({ FAKE_EPHEMERAL_BROKER_UNSUPPORTED: "1" });
+		const { client: client2 } = await brokerRefused.pairedClient();
+		expect((await client2.request("host.info")).ephemeralSessions).toBe(true);
+		await expect(client2.request("session.new", { ephemeral: true })).rejects.toMatchObject({
+			code: -32020,
+			data: { code: "ephemeral_unsupported" },
+		});
+		expect((await client2.request("session.list", {})).sessions).toEqual([]);
+		client2.close();
+	});
+
+	test("ACP exit marks subscribed ephemeral sessions unrecoverable without calling session/load", async () => {
+		const bridge = await useBridge();
+		const { client } = await bridge.pairedClient();
+		const eph = await client.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "crash" }] });
+		const exited = await client.waitFor(
+			e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === AGENT_EXIT,
+		);
+		expect(exited.p.update.ephemeralUnrecoverable).toBe(true);
+		await expect(client.request("session.open", { sessionId: sid, afterSeq: 0, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		await expect(client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "after" }] })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		await expect(client.request("session.setConfig", { sessionId: sid, configId: "model", value: "fake/model-b" })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		expect(await client.request("session.delete", { sessionId: sid })).toEqual({ ok: true });
+		client.close();
+	});
+
+	test("ACP ephemeral_session_unrecoverable on prompt ends the turn and blocks further operations", async () => {
+		const bridge = await useBridge();
+		const { client } = await bridge.pairedClient();
+		const eph = await client.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "__ephemeral_unrecoverable__" }] });
+		const ended = await client.waitFor(turnEnd(sid));
+		expect(ended.p.update.stopReason).toBe("error");
+		expect(ended.p.update.code).toBe("ephemeral_session_unrecoverable");
+		await expect(client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "retry" }] })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		await expect(client.request("session.open", { sessionId: sid, afterSeq: 0, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		client.close();
+	});
+
+	test("reopening an ephemeral session after a bridge restart fails closed as unrecoverable", async () => {
+		const bridge = await useBridge();
+		const { client, identity } = await bridge.pairedClient();
+		const eph = await client.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		client.close();
+		await bridge.halt();
+		running.splice(running.indexOf(bridge), 1);
+
+		const restarted = await useBridge({ GJCM_HOME: bridge.home });
+		const again = await BridgeClient.connect(restarted.endpoint, identity);
+		await expect(again.request("session.open", { sessionId: sid, afterSeq: 0, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		expect((await again.request("session.list", {})).sessions).toEqual([]);
+		again.close();
+	});
+});

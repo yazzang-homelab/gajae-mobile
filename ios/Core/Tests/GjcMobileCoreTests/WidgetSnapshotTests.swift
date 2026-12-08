@@ -106,4 +106,27 @@ final class WidgetSnapshotTests: XCTestCase {
         XCTAssertEqual(WidgetState.age(t0, now: min(150)), "2시간 전")
         XCTAssertEqual(WidgetState.age(t0, now: min(60 * 30)), "1일 전")
     }
+
+    func testEphemeralSessionsAndPermissionsAreExcludedFromWidgetSnapshot() throws {
+        let ephPerm = try JSONDecoder().decode(
+            PermissionRequest.self,
+            from: Data(#"{"requestId":"ep1","sessionId":"eph-1","toolCall":{"title":"bash"},"options":[],"ephemeral":true}"#.utf8)
+        )
+        let normalPerm = try ask("np1", "norm-1")
+        let host = WidgetHost.observe(
+            previous: nil,
+            hostId: "h",
+            name: "맥북",
+            sessions: [
+                summary("norm-1", true, title: "일반 세션"),
+                SessionSummary(sessionId: "eph-1", cwd: "/tmp/secret", title: "임시 세션", updatedAt: nil, running: true, ephemeral: true),
+            ],
+            waiting: [normalPerm, ephPerm],
+            now: t0
+        )
+        XCTAssertEqual(host.sessions.map(\.sessionId), ["norm-1"])
+        let encoded = String(decoding: try WidgetHost.encode([host]), as: UTF8.self)
+        XCTAssertFalse(encoded.contains("eph-1"))
+        XCTAssertFalse(encoded.contains("임시 세션"))
+    }
 }

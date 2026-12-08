@@ -138,9 +138,9 @@ export function startBridgeServer(options: BridgeServerOptions): Server<Conn> {
 			case "session.list":
 				return hub.listSessions({ cwd: p?.cwd, cursor: p?.cursor, query: p?.query });
 			case "session.new":
-				return hub.newSession(clientId, { cwd: p?.cwd });
+				return hub.newSession(clientId, { cwd: p?.cwd, ephemeral: p?.ephemeral });
 			case "session.open":
-				return hub.openSession(clientId, { sessionId: p.sessionId, cwd: p.cwd, afterSeq: p.afterSeq });
+				return hub.openSession(clientId, { sessionId: p.sessionId, cwd: p.cwd, afterSeq: p.afterSeq, ephemeral: p?.ephemeral });
 			case "session.fork":
 				return hub.forkSession(clientId, { sessionId: p.sessionId, cwd: p.cwd });
 			case "session.delete":

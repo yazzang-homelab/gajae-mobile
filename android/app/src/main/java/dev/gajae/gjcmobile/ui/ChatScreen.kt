@@ -88,11 +88,27 @@ import dev.gajae.gjcmobile.core.tr
 @Composable
 fun ChatTitle(chat: ChatModel) {
     Column {
-        Text(chat.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (chat.ephemeral) {
+                Text(
+                    tr("임시", "Temp", "临时"),
+                    style = MaterialTheme.typography.labelSmall,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (chat.unrecoverable) Palette.gajaeRed else Palette.strawGold,
+                )
+            }
+            Text(chat.title, style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            Box(Modifier.size(6.dp).clip(CircleShape).background(if (chat.connected) Palette.visorGreen else Palette.gajaeRed))
+            Box(Modifier.size(6.dp).clip(CircleShape).background(if (chat.connected && !chat.unrecoverable) Palette.visorGreen else Palette.gajaeRed))
+            val detail = chat.configOption(ConfigTarget.MODEL)?.currentChoiceName ?: displayPath(chat.cwd)
+            val subtitle = when {
+                chat.unrecoverable -> tr("종료됨 · 복구 불가", "Ended · unrecoverable", "已结束 · 无法恢复")
+                chat.ephemeral -> tr("트랜스크립트 저장 안 함", "Transcript not saved", "不保存记录") + " · " + detail
+                else -> detail
+            }
             Text(
-                " " + (chat.configOption(ConfigTarget.MODEL)?.currentChoiceName ?: displayPath(chat.cwd)),
+                " $subtitle",
                 style = MaterialTheme.typography.labelSmall, color = Palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis,
             )
         }
@@ -107,24 +123,31 @@ fun ChatActions(model: AppModel, chat: ChatModel) {
     var menu by remember { mutableStateOf(false) }
     var modelSheet by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    IconButton(onClick = { modelSheet = true }, enabled = chat.connected) { Icon(Icons.Filled.Settings, contentDescription = tr("모델", "Model", "模型")) }
+    val liveControls = chat.connected && !chat.unrecoverable
+    IconButton(onClick = { modelSheet = true }, enabled = liveControls) { Icon(Icons.Filled.Settings, contentDescription = tr("모델", "Model", "模型")) }
     Box {
-        IconButton(onClick = { menu = true }, enabled = chat.connected) { Icon(Icons.Filled.MoreVert, contentDescription = tr("세션 메뉴", "Session menu", "会话菜单")) }
+        IconButton(onClick = { menu = true }, enabled = chat.connected || chat.unrecoverable) { Icon(Icons.Filled.MoreVert, contentDescription = tr("세션 메뉴", "Session menu", "会话菜单")) }
         DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-            DropdownMenuItem(text = { Text(modelSummary(chat)) }, onClick = { menu = false; modelSheet = true })
+            DropdownMenuItem(text = { Text(modelSummary(chat)) }, enabled = liveControls, onClick = { menu = false; modelSheet = true })
             DropdownMenuItem(text = { Text(if (model.showThinking) tr("추론 보기: 켬", "Show reasoning: on", "显示推理：开") else tr("추론 보기: 끔", "Show reasoning: off", "显示推理：关")) }, onClick = { menu = false; model.toggleThinking() })
             DropdownMenuItem(
                 text = { Text(if (chat.fastMode == true) tr("빠른 모드: 켬", "Fast mode: on", "快速模式：开") else tr("빠른 모드: 끔", "Fast mode: off", "快速模式：关")) },
+                enabled = liveControls,
                 onClick = { menu = false; scope.launch { chat.setFast(chat.fastMode != true) } },
             )
             // Each tap moves to the next mode, like the TUI's mode-cycling hotkeys.
             chat.permissionMode?.let { mode ->
                 DropdownMenuItem(
                     text = { Text(tr("권한모드: ${mode.label}", "Permission mode: ${mode.label}", "权限模式：${mode.label}")) },
+                    enabled = liveControls,
                     onClick = { menu = false; scope.launch { chat.cyclePermissionMode() } },
                 )
             }
-            DropdownMenuItem(text = { Text(tr("/btw 잠깐 묻기 (기록 안 남음)", "/btw quick question (not saved)", "/btw 快速提问（不保存）")) }, onClick = { menu = false; chat.openBtw() })
+            DropdownMenuItem(
+                text = { Text(tr("/btw 잠깐 묻기 (기록 안 남음)", "/btw quick question (not saved)", "/btw 快速提问（不保存）")) },
+                enabled = liveControls,
+                onClick = { menu = false; chat.openBtw() },
+            )
             HorizontalDivider()
             DropdownMenuItem(text = { Text(tr("마지막 답변 복사", "Copy last answer", "复制最后回答")) }, onClick = {
                 menu = false
@@ -137,7 +160,7 @@ fun ChatActions(model: AppModel, chat: ChatModel) {
                 }
             })
             DropdownMenuItem(
-                text = { Text(tr("세션 삭제", "Delete session", "删除会话"), color = Palette.gajaeRed) },
+                text = { Text(if (chat.ephemeral) tr("임시 채팅 종료", "End temporary chat", "结束临时聊天") else tr("세션 삭제", "Delete session", "删除会话"), color = Palette.gajaeRed) },
                 enabled = !chat.running,
                 onClick = { menu = false; confirmDelete = true },
             )
@@ -149,9 +172,9 @@ fun ChatActions(model: AppModel, chat: ChatModel) {
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text(tr("이 세션을 삭제할까요?", "Delete this session?", "删除此会话？")) },
-            text = { Text(tr("호스트의 gjc 세션 기록이 지워집니다.", "The gjc session history on the host is deleted.", "主机上的 gjc 会话记录将被删除。")) },
-            confirmButton = { TextButton(onClick = { confirmDelete = false; scope.launch { chat.deleteSelf() } }) { Text(tr("실행", "Delete", "删除"), color = Palette.gajaeRed) } },
+            title = { Text(if (chat.ephemeral) tr("임시 채팅을 종료할까요?", "End this temporary chat?", "结束此临时聊天？") else tr("이 세션을 삭제할까요?", "Delete this session?", "删除此会话？")) },
+            text = { Text(if (chat.ephemeral) tr("현재 임시 채팅을 종료합니다. gjc 세션 트랜스크립트는 저장되지 않습니다.", "Ends this temporary chat. No gjc session transcript is saved.", "将结束当前临时聊天。不会保存 gjc 会话记录。") else tr("호스트의 gjc 세션 기록이 지워집니다.", "The gjc session history on the host is deleted.", "主机上的 gjc 会话记录将被删除。")) },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; scope.launch { chat.deleteSelf() } }) { Text(if (chat.ephemeral) tr("종료", "End", "结束") else tr("실행", "Delete", "删除"), color = Palette.gajaeRed) } },
             dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text(tr("취소", "Cancel", "取消")) } },
         )
     }
@@ -242,7 +265,22 @@ fun ChatScreen(model: AppModel, chat: ChatModel) {
         chat.permissions.firstOrNull()?.let { request ->
             PermissionCard(request, Modifier.padding(horizontal = 16.dp, vertical = 4.dp)) { option -> scope.launch { chat.respond(request, option) } }
         }
-        Composer(
+        if (chat.unrecoverable) {
+            Column(
+                Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp).card(stroke = Palette.gajaeRed).padding(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    tr("이 임시 세션은 연결이 끊겨 복구할 수 없습니다.", "This temporary session ended and cannot be recovered.", "此临时会话已断开，无法恢复。"),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = Palette.cream,
+                )
+                Button(
+                    onClick = { chat.startFreshChatAfterUnrecoverable() },
+                    colors = ButtonDefaults.buttonColors(containerColor = Palette.gajaeRed, contentColor = Palette.cream),
+                ) { Text(tr("새 채팅 시작", "Start new chat", "开始新聊天")) }
+            }
+        } else Composer(
             draft = chat.draft,
             onDraft = { chat.draft = it },
             placeholder = if (chat.running) tr("끼어들 지시 (진행 중인 턴에 전달)", "Steer (goes into the running turn)", "插入指令（发送到正在进行的回合）") else tr("gjc에게 지시 · /btw 잠깐 묻기", "Instruct gjc · /btw quick question", "向 gjc 下达指令 · /btw 快速提问"),

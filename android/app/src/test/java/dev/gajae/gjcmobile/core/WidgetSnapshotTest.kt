@@ -145,4 +145,27 @@ class WidgetSnapshotTest {
         assertEquals("2시간 전", WidgetState.age(t0, min(150)))
         assertEquals("1일 전", WidgetState.age(t0, min(60 * 30)))
     }
+
+    @Test
+    fun ephemeralSessionsAndPermissionsAreExcludedFromWidgetSnapshot() {
+        val ephPerm = PermissionRequest.from(
+            parseJson("""{"requestId":"ep1","sessionId":"eph-1","toolCall":{"title":"bash"},"options":[],"ephemeral":true}"""),
+        )!!
+        val normalPerm = ask("np1", "norm-1")
+        val host = WidgetHost.observe(
+            null,
+            "h",
+            "맥북",
+            listOf(
+                summary("norm-1", true, title = "일반 세션"),
+                SessionSummary("eph-1", "/tmp/secret", "임시 세션", null, running = true, ephemeral = true),
+            ),
+            listOf(normalPerm, ephPerm),
+            t0,
+        )
+        assertEquals(listOf("norm-1"), host.sessions.map { it.sessionId })
+        val encoded = WidgetHost.encode(listOf(host))
+        assertFalse(encoded.contains("eph-1"))
+        assertFalse(encoded.contains("임시 세션"))
+    }
 }

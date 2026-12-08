@@ -32,6 +32,7 @@ interface DemoSession {
 	plan: { content: string; status: string }[];
 	jobs: { id: string; label: string; status: string }[];
 	goal?: { objective: string; status: "active" | "paused" | "completed" };
+	ephemeral?: boolean;
 }
 
 interface QueuedMessage {
@@ -64,6 +65,7 @@ function transcriptFile(id: string) {
 
 /** gjc's saved-session layout (header record first) so the bridge's session list and resume work unchanged. */
 function save(session: DemoSession) {
+	if (session.ephemeral) return;
 	const header = { type: "session", version: 5, id: session.id, timestamp: session.createdAt, cwd: session.cwd, title: session.title };
 	const body = session.history.map(h => JSON.stringify({ type: "message", role: h.role, text: h.text }));
 	fs.writeFileSync(transcriptFile(session.id), `${[JSON.stringify(header), ...body].join("\n")}\n`);
@@ -299,7 +301,7 @@ async function prompt(session: DemoSession, blocks: any[]): Promise<string> {
 	}
 }
 
-function newSession(cwd: string): DemoSession {
+function newSession(cwd: string, ephemeral = false): DemoSession {
 	const session: DemoSession = {
 		id: crypto.randomUUID(),
 		cwd: cwd || "/home/demo/demo-project",
@@ -311,6 +313,7 @@ function newSession(cwd: string): DemoSession {
 		contextStart: 0,
 		plan: [],
 		jobs: [],
+		...(ephemeral ? { ephemeral: true } : {}),
 	};
 	sessions.set(session.id, session);
 	attached.add(session.id);
@@ -327,18 +330,22 @@ async function handle(msg: any) {
 		case "initialize":
 			return reply({
 				protocolVersion: 1,
+				_meta: { gjc: { ephemeralSessions: true } },
 				agentInfo: { name: "gjc-demo", version: "demo" },
 				authMethods: [],
 				agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
 			});
 		case "session/new": {
-			const created = newSession(params.cwd);
+			const eph = params?._meta?.gjc?.ephemeral;
+			if (eph !== undefined && typeof eph !== "boolean") return fail(-32602, "ACP _meta.gjc.ephemeral must be a boolean.");
+			const created = newSession(params.cwd, eph === true);
 			reply({ sessionId: created.id, configOptions: configOptions(created) });
 			phase(created.id, false);
 			return;
 		}
 		case "session/load": {
 			if (!session) return fail(-32002, "not found");
+			if (session.ephemeral) return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ACP temporary session ${session.id} cannot be loaded or resumed.`, data: { code: "operation_prohibited" } } });
 			attached.add(session.id);
 			permissionModes.delete(session.id);
 			for (const h of session.history)
@@ -349,7 +356,7 @@ async function handle(msg: any) {
 			return reply({ configOptions: configOptions(session) });
 		}
 		case "session/fork": {
-			if (!session) return fail(-32002, "not found");
+			if (!session || session.ephemeral) return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: Saved ACP session does not exist: ${params.sessionId}`, data: { code: "not_found" } } });
 			const forked = newSession(params.cwd ?? session.cwd);
 			forked.history = [...session.history];
 			forked.title = `${session.title} (포크)`;

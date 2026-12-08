@@ -173,4 +173,48 @@ final class BridgeLiveTests: XCTestCase {
         _ = try await again.hostInfo()
         await again.close()
     }
+
+    func testEphemeralSessionOverRealBridge() async throws {
+        guard let bridgeDir = ProcessInfo.processInfo.environment["GJCM_BRIDGE_DIR"] else {
+            throw XCTSkip("set GJCM_BRIDGE_DIR to run the live bridge test")
+        }
+        let bridge = try startBridge(bridgeDir: bridgeDir)
+        let device = DeviceIdentity()
+        let client = try await BridgeClient.connect(url: bridge.endpoint, device: device, hostKey: bridge.hostKey,
+                                                    deviceName: "swift-test", pairing: bridge.pairing)
+        let info = try await client.hostInfo()
+        XCTAssertTrue(info.supportsEphemeralSessions)
+
+        let opened = try await client.newSession(cwd: nil, ephemeral: true)
+        XCTAssertTrue(opened.isEphemeral)
+        try await client.prompt(opened.sessionId, blocks: [.text("hello ephemeral")])
+        var transcript = SessionTranscript()
+        transcript.apply(snapshot: opened)
+        for await event in client.events {
+            if case let .sessionUpdate(sid, update) = event, sid == opened.sessionId {
+                transcript.apply(update)
+                if update.update["sessionUpdate"]?.string == "x_gjcm_turn_end" { break }
+            }
+        }
+        let listed = try await client.listSessions()
+        XCTAssertTrue(listed.sessions.isEmpty)
+
+        do {
+            _ = try await client.forkSession(opened.sessionId)
+            XCTFail("expected ephemeral_operation_unsupported")
+        } catch let BridgeError.remote(code, _, reason) {
+            XCTAssertEqual(code, -32020)
+            XCTAssertEqual(reason, "ephemeral_operation_unsupported")
+        }
+
+        try await client.deleteSession(opened.sessionId)
+        do {
+            _ = try await client.openSession(opened.sessionId, cwd: opened.cwd, afterSeq: 0, ephemeral: true)
+            XCTFail("expected ephemeral_session_unrecoverable")
+        } catch let BridgeError.remote(code, _, reason) {
+            XCTAssertEqual(code, -32022)
+            XCTAssertEqual(reason, "ephemeral_session_unrecoverable")
+        }
+        await client.close()
+    }
 }

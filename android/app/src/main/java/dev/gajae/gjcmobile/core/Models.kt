@@ -227,7 +227,9 @@ sealed class BridgeEvent {
     data class Permission(val request: PermissionRequest) : BridgeEvent()
     data class PermissionResolved(val requestId: String, val sessionId: String) : BridgeEvent()
     data class Status(val status: SessionStatus) : BridgeEvent()
-    data class Disconnected(val reason: String) : BridgeEvent()
+    data class Disconnected(val cause: Throwable? = null) : BridgeEvent() {
+        val reason: String get() = cause?.message ?: cause?.toString() ?: "closed"
+    }
 
     companion object {
         fun parse(name: String, payload: JsonElement?): BridgeEvent? = when (name) {

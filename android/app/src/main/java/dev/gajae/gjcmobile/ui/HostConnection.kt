@@ -45,7 +45,10 @@ class HostConnection(
         data object Idle : Status()
         data object Connecting : Status()
         data object Connected : Status()
-        data class Failed(val reason: String) : Status()
+        /** Holds [error] itself so [reason] follows later language switches. */
+        data class Failed(val error: Throwable) : Status() {
+            val reason: String get() = error.userMessage()
+        }
     }
 
     var host by mutableStateOf(host); private set
@@ -56,7 +59,8 @@ class HostConnection(
     var nextCursor by mutableStateOf<String?>(null); private set
     var loadingMore by mutableStateOf(false); private set
     /** Why the last session-list request failed while the connection stayed up (an error reply from the bridge). */
-    var listError by mutableStateOf<String?>(null); private set
+    private var listFailure by mutableStateOf<Throwable?>(null)
+    val listError: String? get() = listFailure?.userMessage()
     var searchQuery by mutableStateOf(""); private set
     /** The host home's chat (null shows the new-chat composer) and that composer's directory. */
     var activeChat by mutableStateOf<ChatModel?>(null)
@@ -87,7 +91,7 @@ class HostConnection(
         eventJob?.cancel()
         client?.close()
         client = null
-        listError = null
+        listFailure = null
         status = Status.Idle
     }
 
@@ -118,12 +122,12 @@ class HostConnection(
             } catch (e: BridgeException.Rejected) {
                 // A cancelled loop must not overwrite the state of whatever replaced it (e.g. an adopted pairing).
                 currentCoroutineContext().ensureActive()
-                status = Status.Failed(e.userMessage())
+                status = Status.Failed(e)
                 return // unpaired: retrying cannot help
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 currentCoroutineContext().ensureActive()
-                status = Status.Failed(e.userMessage())
+                status = Status.Failed(e)
                 delay(backoff.failedDial())
             }
         }
@@ -136,7 +140,7 @@ class HostConnection(
         this.client?.takeIf { it !== client }?.close()
         this.client = client
         status = Status.Connected
-        listError = null
+        listFailure = null
         listKnown = false
         waitingKnown = false
         arrivedSinceAttach.clear()
@@ -190,8 +194,8 @@ class HostConnection(
                 client = null
                 listKnown = false
                 waitingKnown = false
-                listError = null
-                status = Status.Failed(event.reason)
+                listFailure = null
+                status = Status.Failed(event.cause ?: BridgeException.Disconnected())
                 // A drop right after attaching waits before the next dial (see ReconnectBackoff).
                 ensureConnected(backoff.dropped(SystemClock.elapsedRealtime()))
             }
@@ -217,7 +221,7 @@ class HostConnection(
             alerts.sessions(list.sessions).forEach(::notify)
             sessions = list.sessions
             nextCursor = list.nextCursor
-            listError = null
+            listFailure = null
             if (searchQuery.isEmpty()) {
                 listKnown = true
                 recordWidget()
@@ -232,8 +236,8 @@ class HostConnection(
         when (SessionListFailure.classify(e)) {
             SessionListFailure.Cancelled -> throw e
             SessionListFailure.Disconnected -> Unit // the event stream reports the drop and reconnects
-            SessionListFailure.Remote -> listError = e.userMessage()
-            SessionListFailure.Transport -> status = Status.Failed(e.userMessage())
+            SessionListFailure.Remote -> listFailure = e
+            SessionListFailure.Transport -> status = Status.Failed(e)
         }
     }
 
@@ -268,7 +272,7 @@ class HostConnection(
             alerts.sessions(page.sessions).forEach(::notify)
             sessions = sessions + page.sessions.filter { it.sessionId !in known }
             nextCursor = page.nextCursor
-            listError = null
+            listFailure = null
         } catch (e: Exception) {
             handleListFailure(e)
         } finally {

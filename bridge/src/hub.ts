@@ -505,14 +505,17 @@ export class SessionHub {
 			state.channel = undefined;
 			if (state.ephemeral) {
 				if (state.unrecoverable) continue;
+				const wasActive = isActive(state);
 				state.unrecoverable = true;
-				const wasRunning = state.running;
 				state.running = false;
-				if (wasRunning || this.#hasSubscribers(state.sessionId)) {
+				state.hostRunning = false;
+				state.throughput.finish();
+				state.queued = [];
+				if (wasActive || this.#hasSubscribers(state.sessionId)) {
 					this.#append(state, { sessionUpdate: AGENT_EXIT, code, stderrTail: acp.stderrTail.slice(-2000), ephemeralUnrecoverable: true });
 				}
-				// When idle/backgrounded, #append does not flip throughput.active or notify unsubscribed owners; push status explicitly.
-				if (!wasRunning) this.#publishStatus(state);
+				// Always publish the terminal unrecoverable status once; throughput is already finished so #append/#track will not duplicate it.
+				this.#publishStatus(state);
 			} else if (state.running) {
 				state.running = false;
 				state.phoneTurnCut = state.inTmux;
@@ -991,7 +994,9 @@ export class SessionHub {
 			// gjc drains or drops its queue when the turn ends; a follow-up it starts sets the session working again.
 			state.queued = [];
 			// The last message's tokens land in gjc's usage at turn end; take them before reporting the idle rate.
-			void this.#sampleUsage(state).finally(() => this.#publishStatus(state));
+			void this.#sampleUsage(state).finally(() => {
+				if (this.#sessions.get(state.sessionId) === state && !state.unrecoverable) this.#publishStatus(state);
+			});
 		}
 	}
 
@@ -1196,7 +1201,9 @@ export class SessionHub {
 				this.#sampleHostAsks(state);
 				this.#syncRemoteAsks(state);
 				this.#watchStuckTurn(state);
-				void Promise.all([this.#sampleUsage(state), this.#sampleQueue(state)]).finally(() => this.#publishStatus(state));
+				void Promise.all([this.#sampleUsage(state), this.#sampleQueue(state)]).finally(() => {
+					if (this.#sessions.get(state.sessionId) === state && !state.unrecoverable) this.#publishStatus(state);
+				});
 			}
 			if (active.length === 0) {
 				clearInterval(this.#statusTimer);
@@ -1241,8 +1248,15 @@ export class SessionHub {
 		this.#assertEphemeralAccess(clientId, this.#sessions.get(sessionId), sessionId);
 	}
 
-	isEphemeral(sessionId: string): boolean {
-		return this.#sessions.get(sessionId)?.ephemeral === true;
+	/**
+	 * Whether deleting `sessionId` should remove `<uploads>/<sessionId>` on disk.
+	 * True for an in-memory ephemeral session, or for an ephemeral delete of a session no longer in memory
+	 * that does not match an existing saved persistent session on disk (e.g. forgotten across a restart).
+	 */
+	shouldRemoveUploadsOnDelete(sessionId: string, requestedEphemeral = false): boolean {
+		const state = this.#sessions.get(sessionId);
+		if (state) return state.ephemeral === true;
+		return requestedEphemeral && this.#saved.find(sessionId) === undefined;
 	}
 
 	#cancelPermissionsForSession(state: SessionState): void {
@@ -1255,10 +1269,13 @@ export class SessionHub {
 	}
 
 	#markEphemeralLost(state: SessionState): AcpError {
+		if (state.unrecoverable) return ephemeralUnrecoverable();
 		state.loaded = false;
 		state.unrecoverable = true;
 		state.running = false;
 		state.hostRunning = false;
+		state.throughput.finish();
+		state.queued = [];
 		this.#cancelPermissionsForSession(state);
 		this.#publishStatus(state);
 		return ephemeralUnrecoverable();
@@ -1486,8 +1503,8 @@ export class SessionHub {
 		}
 		const state = this.#sessions.get(params.sessionId);
 		this.#assertEphemeralAccess(clientId, state, params.sessionId, params.ephemeral === true);
-		// Ephemeral sessions never persist across bridge restarts: once forgotten by memory, cleanup is already done.
-		if (!state && params.ephemeral === true) return { ok: true };
+		// Ephemeral deletes only apply to in-memory ephemeral sessions (or forgotten ones after a restart).
+		if (params.ephemeral === true && !state?.ephemeral) return { ok: true };
 		if (state?.running) throw new AcpError(-32003, "Stop the running turn before deleting the session");
 		if (state?.ephemeral) {
 			this.#cancelPermissionsForSession(state);
@@ -1700,8 +1717,12 @@ export class SessionHub {
 				state.echoHold = undefined;
 				const message = String(error?.message ?? error);
 				if (state.ephemeral && (errorCode(error) === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
+					const alreadyLost = state.unrecoverable === true;
 					state.loaded = false;
 					state.unrecoverable = true;
+					state.hostRunning = false;
+					state.throughput.finish();
+					state.queued = [];
 					this.#cancelPermissionsForSession(state);
 					this.#endTurn(state, {
 						sessionUpdate: TURN_END,
@@ -1709,6 +1730,7 @@ export class SessionHub {
 						error: ephemeralUnrecoverable().message,
 						code: "ephemeral_session_unrecoverable",
 					});
+					if (!alreadyLost) this.#publishStatus(state);
 					return;
 				}
 				if (message.includes(STALE_ATTACHMENT)) state.loaded = false;

@@ -2231,4 +2231,145 @@ describe("ephemeral sessions (#24)", () => {
 		owner.close();
 		other.close();
 	});
+
+	test("off-screen ephemeral session crashing after prompt before any session/update still receives one unrecoverable status", async () => {
+		const bridge = await useBridge();
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+		const { client: bystander } = await bridge.pairedClient("other-phone");
+
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		await owner.request("session.close", { sessionId: sid });
+		const before = owner.events.length;
+		await owner.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "crash_immediate" }] });
+
+		const lost = await owner.waitFor(
+			e => e.ev === "session.status" && e.p.sessionId === sid && e.p.unrecoverable === true && owner.events.indexOf(e) >= before,
+		);
+		expect(lost.p.ephemeral).toBe(true);
+		expect(lost.p.running).toBe(false);
+		await Bun.sleep(50);
+		expect(
+			owner.events.slice(before).filter(e => e.ev === "session.status" && e.p.sessionId === sid && e.p.unrecoverable === true),
+		).toHaveLength(1);
+		expect(bystander.events.some(e => e.p?.sessionId === sid)).toBe(false);
+
+		owner.close();
+		bystander.close();
+	});
+
+	test("off-screen ephemeral session waiting on a permission or host-active turn resolves cleanly on ACP exit", async () => {
+		// 1. Pending tool permission when ACP crashes clears both permission and running status once.
+		const bridgePerm = await useBridge();
+		const { client: ownerPerm } = await bridgePerm.pairedClient("owner-phone");
+		const { client: bystanderPerm } = await bridgePerm.pairedClient("other-phone");
+
+		const ephPerm = await ownerPerm.request("session.new", { ephemeral: true });
+		const sidPerm = ephPerm.sessionId;
+		const permStart = ownerPerm.events.length;
+		await ownerPerm.request("session.prompt", { sessionId: sidPerm, prompt: [{ type: "text", text: "run tool" }] });
+		const perm = await ownerPerm.waitFor(
+			e => e.ev === "permission.request" && e.p.sessionId === sidPerm && ownerPerm.events.indexOf(e) >= permStart,
+		);
+		await ownerPerm.request("session.close", { sessionId: sidPerm });
+		const beforePermCrash = ownerPerm.events.length;
+		void ownerPerm.request("sdk.control", { sessionId: sidPerm, op: "turn.steer", input: { text: "crash" } }).catch(() => {});
+		const resolved = await ownerPerm.waitFor(
+			e => e.ev === "permission.resolved" && e.p.requestId === perm.p.requestId && ownerPerm.events.indexOf(e) >= beforePermCrash,
+		);
+		expect(resolved.p.sessionId).toBe(sidPerm);
+		const lostPerm = await ownerPerm.waitFor(
+			e => e.ev === "session.status" && e.p.sessionId === sidPerm && e.p.unrecoverable === true && ownerPerm.events.indexOf(e) >= beforePermCrash,
+		);
+		expect(lostPerm.p.ephemeral).toBe(true);
+		expect(lostPerm.p.running).toBe(false);
+		await Bun.sleep(50);
+		expect(
+			ownerPerm.events.slice(beforePermCrash).filter(e => e.ev === "session.status" && e.p.sessionId === sidPerm && e.p.unrecoverable === true),
+		).toHaveLength(1);
+		expect(bystanderPerm.events.some(e => e.p?.sessionId === sidPerm)).toBe(false);
+		ownerPerm.close();
+		bystanderPerm.close();
+
+		// 2. Host-active (hostRunning=true, no phone turn) off-screen ephemeral session reports running:false once on ACP exit.
+		const bridgeHost = await useBridge();
+		const { client: ownerHost } = await bridgeHost.pairedClient("owner-phone");
+		const { client: bystanderHost } = await bridgeHost.pairedClient("other-phone");
+
+		const ephHost = await ownerHost.request("session.new", { ephemeral: true });
+		const sidHost = ephHost.sessionId;
+		const hostStart = ownerHost.events.length;
+		await ownerHost.request("sdk.control", { sessionId: sidHost, op: "turn.steer", input: { text: "terminal turn" } });
+		await ownerHost.waitFor(
+			e => e.ev === "session.status" && e.p.sessionId === sidHost && e.p.running === true && ownerHost.events.indexOf(e) >= hostStart,
+		);
+		await ownerHost.request("session.close", { sessionId: sidHost });
+		const beforeHostCrash = ownerHost.events.length;
+		void ownerHost.request("sdk.control", { sessionId: sidHost, op: "turn.steer", input: { text: "crash" } }).catch(() => {});
+		const lostHost = await ownerHost.waitFor(
+			e => e.ev === "session.status" && e.p.sessionId === sidHost && e.p.unrecoverable === true && ownerHost.events.indexOf(e) >= beforeHostCrash,
+		);
+		expect(lostHost.p.ephemeral).toBe(true);
+		expect(lostHost.p.running).toBe(false);
+		await Bun.sleep(50);
+		expect(
+			ownerHost.events.slice(beforeHostCrash).filter(e => e.ev === "session.status" && e.p.sessionId === sidHost && e.p.unrecoverable === true),
+		).toHaveLength(1);
+		expect(bystanderHost.events.some(e => e.p?.sessionId === sidHost)).toBe(false);
+		ownerHost.close();
+		bystanderHost.close();
+	});
+
+	test("session.delete with ephemeral:true keeps unloaded and loaded saved persistent sessions and their uploads intact", async () => {
+		const bridge = await useBridge();
+		const { client, identity } = await bridge.pairedClient("owner-phone");
+
+		// Create a saved persistent session with a committed upload on disk.
+		const saved = await client.request("session.new", {});
+		const savedSid = saved.sessionId;
+		await client.request("session.prompt", { sessionId: savedSid, prompt: [{ type: "text", text: "save me" }] });
+		await client.waitFor(turnEnd(savedSid));
+		const savedBytes = Buffer.from("persistent-attachment");
+		const savedSha = crypto.createHash("sha256").update(savedBytes).digest("hex");
+		const savedBegin = await client.request("upload.begin", { sessionId: savedSid, name: "keep.txt", size: savedBytes.length, sha256: savedSha });
+		await client.request("upload.chunk", { uploadId: savedBegin.uploadId, offset: 0, data: savedBytes.toString("base64") });
+		const savedCommit = await client.request("upload.commit", { uploadId: savedBegin.uploadId });
+		expect(fs.existsSync(savedCommit.path)).toBe(true);
+
+		// Create an ephemeral session with a committed upload on disk, then restart the bridge so both leave memory.
+		const eph = await client.request("session.new", { ephemeral: true });
+		const ephSid = eph.sessionId;
+		const ephBytes = Buffer.from("ephemeral-leftover");
+		const ephSha = crypto.createHash("sha256").update(ephBytes).digest("hex");
+		const ephBegin = await client.request("upload.begin", { sessionId: ephSid, name: "temp.txt", size: ephBytes.length, sha256: ephSha });
+		await client.request("upload.chunk", { uploadId: ephBegin.uploadId, offset: 0, data: ephBytes.toString("base64") });
+		const ephCommit = await client.request("upload.commit", { uploadId: ephBegin.uploadId });
+		expect(fs.existsSync(ephCommit.path)).toBe(true);
+
+		client.close();
+		await bridge.halt();
+		running.splice(running.indexOf(bridge), 1);
+
+		const restarted = await useBridge({ GJCM_HOME: bridge.home });
+		const again = await BridgeClient.connect(restarted.endpoint, identity);
+
+		// Unloaded saved persistent session: ephemeral delete must NOT wipe its uploads or session.
+		expect(await again.request("session.delete", { sessionId: savedSid, ephemeral: true })).toEqual({ ok: true });
+		expect(fs.existsSync(savedCommit.path)).toBe(true);
+		expect(fs.existsSync(path.join(restarted.state.uploadsDir, savedSid))).toBe(true);
+		expect((await again.request("session.list", {})).sessions.map((s: any) => s.sessionId)).toContain(savedSid);
+
+		// Forgotten ephemeral session after restart: ephemeral delete still removes leftover uploads on disk.
+		expect(await again.request("session.delete", { sessionId: ephSid, ephemeral: true })).toEqual({ ok: true });
+		expect(fs.existsSync(ephCommit.path)).toBe(false);
+		expect(fs.existsSync(path.join(restarted.state.uploadsDir, ephSid))).toBe(false);
+
+		// Loaded saved persistent session: ephemeral delete must also leave both session and uploads intact.
+		await again.request("session.open", { sessionId: savedSid, afterSeq: 0 });
+		expect(await again.request("session.delete", { sessionId: savedSid, ephemeral: true })).toEqual({ ok: true });
+		expect(fs.existsSync(savedCommit.path)).toBe(true);
+		expect((await again.request("session.list", {})).sessions.map((s: any) => s.sessionId)).toContain(savedSid);
+
+		again.close();
+	});
 });

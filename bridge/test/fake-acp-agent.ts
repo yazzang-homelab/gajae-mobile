@@ -465,6 +465,7 @@ async function handle(msg: any) {
 				persist();
 				saveTranscript(sid, sessionCwds.get(sid) ?? "/tmp");
 			}
+			if (texts.join(" ") === "crash_immediate") process.exit(3);
 			for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
 			if (texts.join(" ") === "crash") process.exit(3);
 			// "malformed" stands for a gjc that writes lines outside the protocol before its real reply.

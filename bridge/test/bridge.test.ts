@@ -2372,4 +2372,112 @@ describe("ephemeral sessions (#24)", () => {
 
 		again.close();
 	});
+
+	test("session.open with ephemeral:true fails closed on a loaded persistent session", async () => {
+		const bridge = await useBridge();
+		const { client } = await bridge.pairedClient("owner-phone");
+
+		const saved = await client.request("session.new", {});
+		const savedSid = saved.sessionId;
+		await client.request("session.prompt", { sessionId: savedSid, prompt: [{ type: "text", text: "persist" }] });
+		await client.waitFor(turnEnd(savedSid));
+
+		await expect(client.request("session.open", { sessionId: savedSid, afterSeq: 0, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		// Opening it normally as a persistent session still works.
+		const reopened = await client.request("session.open", { sessionId: savedSid, afterSeq: 0 });
+		expect(reopened.sessionId).toBe(savedSid);
+		expect(reopened.ephemeral).toBeUndefined();
+		client.close();
+	});
+
+	test("ephemeral loss via stale SDK resolves pending permissions once and ignores late ACP updates and uploads", async () => {
+		const bridge = await useBridge({ FAKE_LATE_UPDATE_ON_STALE: "1" });
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		const permStart = owner.events.length;
+		await owner.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "run tool" }] });
+		const perm = await owner.waitFor(
+			e => e.ev === "permission.request" && e.p.sessionId === sid && owner.events.indexOf(e) >= permStart,
+		);
+
+		const beforeLoss = owner.events.length;
+		await expect(owner.request("sdk.query", { sessionId: sid, op: "usage.get" })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		await owner.waitFor(
+			e => e.ev === "permission.resolved" && e.p.requestId === perm.p.requestId && owner.events.indexOf(e) >= beforeLoss,
+		);
+		// Wait past the delayed late session_info_update(running:true) notification.
+		await Bun.sleep(100);
+
+		const afterLoss = owner.events.slice(beforeLoss);
+		expect(afterLoss.filter(e => e.ev === "permission.resolved" && e.p.requestId === perm.p.requestId)).toHaveLength(1);
+		const statuses = afterLoss.filter(e => e.ev === "session.status" && e.p.sessionId === sid);
+		expect(statuses).toHaveLength(1);
+		expect(statuses[0].p.running).toBe(false);
+		expect(statuses[0].p.unrecoverable).toBe(true);
+		expect(afterLoss.some(e => e.ev === "session.update" && e.p.sessionId === sid && e.p.update.sessionUpdate === "session_info_update")).toBe(false);
+
+		// Uploads targeting an already-unrecoverable ephemeral session fail closed without touching disk.
+		const data = Buffer.from("stale-upload");
+		const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+		await expect(
+			owner.request("upload.begin", { sessionId: sid, name: "leak.txt", size: data.length, sha256 }),
+		).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		expect(fs.existsSync(path.join(bridge.state.uploadsDir, sid))).toBe(false);
+
+		// A subsequent ACP recycle must not emit another unrecoverable status.
+		process.kill(bridge.pid, "SIGHUP");
+		await Bun.sleep(80);
+		expect(owner.events.slice(beforeLoss).filter(e => e.ev === "session.status" && e.p.sessionId === sid)).toHaveLength(1);
+		owner.close();
+	});
+
+	test("concurrent upload.begin and session.prompt fail closed while ephemeral session.delete is in flight", async () => {
+		const bridge = await useBridge({ FAKE_DELAY_DELETE_MS: "120" });
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+		const { client: other } = await bridge.pairedClient("other-phone");
+
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		const data = Buffer.from("race-upload");
+		const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+
+		const delPromise = owner.request("session.delete", { sessionId: sid, ephemeral: true });
+		try {
+			await Bun.sleep(20);
+			// Non-owner still gets generic unknown session (-32002) without revealing the ephemeral session.
+			await expect(
+				other.request("upload.begin", { sessionId: sid, name: "probe.txt", size: data.length, sha256 }),
+			).rejects.toMatchObject({ code: -32002 });
+			// Owner gets unrecoverable (-32022) and cannot upload or prompt into a session being deleted.
+			await expect(
+				owner.request("upload.begin", { sessionId: sid, name: "race.txt", size: data.length, sha256 }),
+			).rejects.toMatchObject({
+				code: -32022,
+				data: { code: "ephemeral_session_unrecoverable" },
+			});
+			await expect(
+				owner.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "too late" }] }),
+			).rejects.toMatchObject({
+				code: -32022,
+				data: { code: "ephemeral_session_unrecoverable" },
+			});
+			expect(await delPromise).toEqual({ ok: true });
+			expect(fs.existsSync(path.join(bridge.state.uploadsDir, sid))).toBe(false);
+		} finally {
+			await delPromise.catch(() => {});
+			owner.close();
+			other.close();
+		}
+	});
 });

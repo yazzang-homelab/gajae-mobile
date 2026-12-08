@@ -620,7 +620,9 @@ export class SessionHub {
 
 	#onNotification(method: string, params: any): void {
 		if (method !== "session/update" || typeof params?.sessionId !== "string") return;
-		const state = this.#stateFor(params.sessionId);
+		const existing = this.#sessions.get(params.sessionId);
+		if (existing?.unrecoverable) return;
+		const state = existing ?? this.#stateFor(params.sessionId);
 		if (this.#holdEcho(state, params.update)) return;
 		this.#append(state, state.inTmux ? terminalAsk(params.update) : params.update, state.quietReplay);
 		this.#lookForHandOver(state, params.update);
@@ -878,8 +880,9 @@ export class SessionHub {
 
 	async #onRequest(method: string, params: any): Promise<unknown> {
 		if (method !== "session/request_permission") throw new AcpError(-32601, `Method not supported by gjc-mobile bridge: ${method}`);
-		const requestId = `perm-${this.#nextPermission++}`;
 		const state = this.#sessions.get(params.sessionId);
+		if (state?.unrecoverable) return { outcome: { outcome: "cancelled" } };
+		const requestId = `perm-${this.#nextPermission++}`;
 		const ephemeral = state?.ephemeral === true;
 		const outcome = await new Promise<PermissionOutcome>(resolve => {
 			const pending: PendingPermission = {
@@ -959,6 +962,7 @@ export class SessionHub {
 
 	/** Feeds the list status (working/idle, tok/s) from the stream every phone sees anyway. */
 	#track(state: SessionState, update: Record<string, unknown>): void {
+		if (state.unrecoverable) return;
 		const kind = update.sessionUpdate;
 		// History replayed by session/load arrives as the same updates; Throughput ignores them outside a live turn.
 		if (typeof kind === "string" && STREAMED_TEXT_UPDATES.has(kind)) {
@@ -1245,7 +1249,9 @@ export class SessionHub {
 	}
 
 	assertSessionAccess(clientId: string, sessionId: string): void {
-		this.#assertEphemeralAccess(clientId, this.#sessions.get(sessionId), sessionId);
+		const state = this.#sessions.get(sessionId);
+		this.#assertEphemeralAccess(clientId, state, sessionId);
+		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 	}
 
 	/**
@@ -1256,15 +1262,15 @@ export class SessionHub {
 	shouldRemoveUploadsOnDelete(sessionId: string, requestedEphemeral = false): boolean {
 		const state = this.#sessions.get(sessionId);
 		if (state) return state.ephemeral === true;
-		return requestedEphemeral && this.#saved.find(sessionId) === undefined;
+		return requestedEphemeral && this.#saved.transcript(sessionId) === undefined;
 	}
 
 	#cancelPermissionsForSession(state: SessionState): void {
 		for (const permission of [...this.#permissions.values()]) {
 			if (permission.sessionId !== state.sessionId) continue;
 			this.#permissions.delete(permission.requestId);
+			// Resolving wakes `#onRequest` (or channel/ask handlers), which broadcasts `permission.resolved` once.
 			permission.resolve({ outcome: "cancelled" });
-			this.#broadcastSession(state, "permission.resolved", { requestId: permission.requestId, sessionId: state.sessionId });
 		}
 	}
 
@@ -1410,7 +1416,7 @@ export class SessionHub {
 		}
 		const existing = this.#sessions.get(params.sessionId);
 		this.#assertEphemeralAccess(clientId, existing, params.sessionId, params.ephemeral === true);
-		if (existing?.unrecoverable || ((existing?.ephemeral || params.ephemeral === true) && !existing?.loaded)) {
+		if (existing?.unrecoverable || (params.ephemeral === true && !existing?.ephemeral) || (existing?.ephemeral && !existing.loaded)) {
 			throw ephemeralUnrecoverable();
 		}
 		const state = this.#stateFor(params.sessionId, params.cwd ?? this.#saved.find(params.sessionId)?.cwd);
@@ -1507,14 +1513,20 @@ export class SessionHub {
 		if (params.ephemeral === true && !state?.ephemeral) return { ok: true };
 		if (state?.running) throw new AcpError(-32003, "Stop the running turn before deleting the session");
 		if (state?.ephemeral) {
+			const wasLoaded = state.loaded && !state.unrecoverable;
+			state.loaded = false;
+			state.unrecoverable = true;
+			state.hostRunning = false;
+			state.throughput.finish();
+			state.queued = [];
 			this.#cancelPermissionsForSession(state);
-			if (state.loaded && !state.unrecoverable) {
+			if (wasLoaded) {
 				const acp = await this.agent();
 				try {
 					await acp.request("session/delete", { sessionId: params.sessionId });
 				} catch (error) {
 					const code = errorCode(error);
-					if (code !== "not_found" && code !== "ephemeral_session_unrecoverable") throw error;
+					if (code !== "not_found" && code !== "ephemeral_session_unrecoverable" && !acp.closed) throw error;
 				}
 			}
 			this.#sessions.delete(params.sessionId);

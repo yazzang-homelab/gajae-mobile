@@ -1,0 +1,65 @@
+name: asc-certs
+
+# Lists the team's certificates, or revokes development certificates by id after review of the list
+# (tools/asc_certs.py, #134). revoke fails closed if vars.ASC_PROTECTED_CERT_IDS is unset, and refuses the
+# whole request if any id is not a development certificate, is in ASC_PROTECTED_CERT_IDS, or a hand-made
+# profile (such as OTA) uses it.
+on:
+  workflow_dispatch:
+    inputs:
+      command:
+        description: list or revoke
+        type: choice
+        options: [list, revoke]
+        default: list
+      ids:
+        description: revoke only - certificate ids from list, separated by spaces
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+
+# Shared with appstore: a revocation never runs during an archive.
+concurrency:
+  group: asc-signing
+  cancel-in-progress: false
+
+jobs:
+  certs:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install cryptography
+
+      - name: App Store Connect API key
+        env:
+          ASC_API_KEY_BASE64: ${{ secrets.ASC_API_KEY_BASE64 }}
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/asc"
+          echo "$ASC_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
+
+      - name: Certificates
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PROTECTED_CERT_IDS: ${{ vars.ASC_PROTECTED_CERT_IDS }}
+          COMMAND: ${{ inputs.command }}
+          IDS: ${{ inputs.ids }}
+        run: |
+          args=(--protect-cert-id "$ASC_PROTECTED_CERT_IDS")
+          if [ "$COMMAND" = revoke ]; then
+            count=0
+            set -f
+            for id in ${IDS//,/ }; do args+=(--id "$id"); count=$((count + 1)); done
+            set +f
+            [ "$count" -gt 0 ] || { echo "revoke needs ids"; exit 1; }
+          fi
+          python3 asc_certs.py --key-id "$ASC_KEY_ID" --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" \
+            --issuer "$ASC_ISSUER_ID" "$COMMAND" "${args[@]}"

@@ -5,6 +5,7 @@ name: appstore
 # upload=false: archive + export only, to prove signing. upload=true: also send the build to App Store
 # Connect, which needs the app record for dev.gajae.gjcmobile to exist (created once in the ASC web UI).
 # Pushing to the `appstore` branch runs the export-only path (workflow_dispatch needs the file on the default branch).
+# The last step revokes the development certificate the archive added to this runner's keychain (#134).
 on:
   push:
     branches: [appstore]
@@ -14,6 +15,11 @@ on:
         description: Upload to App Store Connect (TestFlight)
         type: boolean
         default: false
+
+# One signing job at a time across appstore and asc-certs: a revocation never runs during another run's archive.
+concurrency:
+  group: asc-signing
+  cancel-in-progress: false
 
 jobs:
   archive:
@@ -41,6 +47,22 @@ jobs:
           mkdir -p "$RUNNER_TEMP/asc"
           echo "$ASC_API_KEY_BASE64" | base64 --decode > "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8"
 
+      # Record development certificate IDs on the account and DER hashes already in this runner's keychain
+      # before the archive. Non-blocking so a transient ASC outage never stops a release archive; without a
+      # snapshot file the cleanup step skips revocation safely.
+      - name: Development certificates before the archive
+        continue-on-error: true
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet cryptography
+          "$RUNNER_TEMP/venv/bin/python" asc_certs.py --key-id "$ASC_KEY_ID" \
+            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" \
+            snapshot --out "$RUNNER_TEMP/certs-before.json"
+
       - name: Generate Xcode project
         working-directory: ios
         run: |
@@ -54,6 +76,7 @@ jobs:
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
         run: |
           set -o pipefail
+          security find-identity -v -p codesigning || true
           xcodebuild -project GjcMobile.xcodeproj -scheme GjcMobile -configuration Release \
             -destination 'generic/platform=iOS' -archivePath "$RUNNER_TEMP/GjcMobile.xcarchive" \
             -allowProvisioningUpdates \
@@ -102,3 +125,23 @@ jobs:
           name: appstore-logs
           path: ${{ runner.temp }}/*.log
           retention-days: 7
+
+      # The fresh runner made xcodebuild create an Apple Development certificate for the archive; left on the
+      # account, those pile up until Apple's limit fails the next archive (#134). Only a certificate created
+      # after the snapshot whose DER was added to this runner's keychain during the run (and not protected by
+      # ASC_PROTECTED_CERT_IDS or a hand-made profile) is revoked. The export and upload use distribution signing,
+      # so the uploaded build does not depend on it. Without a snapshot the step is a no-op; without
+      # ASC_PROTECTED_CERT_IDS it fails closed without revoking anything.
+      - name: Revoke this run's development certificate
+        if: always()
+        working-directory: tools
+        env:
+          ASC_KEY_ID: ${{ secrets.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
+          ASC_PROTECTED_CERT_IDS: ${{ vars.ASC_PROTECTED_CERT_IDS }}
+        run: |
+          [ -f "$RUNNER_TEMP/certs-before.json" ] || { echo "no snapshot: skipping revoke-new; nothing revoked"; exit 0; }
+          "$RUNNER_TEMP/venv/bin/python" asc_certs.py --key-id "$ASC_KEY_ID" \
+            --key-path "$RUNNER_TEMP/asc/AuthKey_$ASC_KEY_ID.p8" --issuer "$ASC_ISSUER_ID" \
+            revoke-new --since "$RUNNER_TEMP/certs-before.json" \
+            --protect-cert-id "$ASC_PROTECTED_CERT_IDS"

@@ -94,7 +94,7 @@ class GjcWidget : GlanceAppWidget() {
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
-                        if (multiHost) "${row.label} · ${row.hostName}" else row.label,
+                        if (multiHost) "${row.displayLabel} · ${row.hostName}" else row.displayLabel,
                         maxLines = 1,
                         modifier = GlanceModifier.defaultWeight(),
                         style = TextStyle(color = ColorProvider(CREAM), fontSize = 13.sp),

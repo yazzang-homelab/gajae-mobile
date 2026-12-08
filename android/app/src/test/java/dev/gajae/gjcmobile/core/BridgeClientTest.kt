@@ -14,6 +14,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
+import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -22,6 +23,11 @@ import org.junit.Test
 
 /** Drives BridgeClient against an in-memory server that implements the bridge's side of server.ts. */
 class BridgeClientTest {
+    @After
+    fun restoreKorean() {
+        L10n.language = AppLanguage.KOREAN
+    }
+
     private class Pipe : FrameTransport {
         val toServer = Channel<TransportMessage>(Channel.UNLIMITED)
         val toClient = Channel<TransportMessage>(Channel.UNLIMITED)
@@ -395,6 +401,43 @@ class BridgeClientTest {
             assertEquals(listOf<Int?>(2), lefts)
             val silent = Pipe()
             assertEquals(CodeFailure.CONNECT_TIMEOUT, codeFailure { BridgeClient.pairWithCode(code, timeoutMs = 300, openTransport = { silent }) }.failure)
+        }
+    }
+
+    @Test
+    fun remoteErrorsAndDisconnectCauseFollowLanguageSwitches() = runBlocking {
+        withTimeout(10_000) {
+            val pipe = Pipe()
+            val server = serve(pipe, knownDevice = true)
+            val client = BridgeClient.connect(pipe, DeviceIdentity(), hostPublic, "test")
+            val remote = try {
+                client.request("session.prompt")
+                fail("expected remote error")
+                throw AssertionError()
+            } catch (e: BridgeException.Remote) {
+                e
+            }
+            assertEquals("터미널 턴", remote.detail)
+            L10n.language = AppLanguage.ENGLISH
+            assertTrue(remote.message.contains("Press Esc in the terminal"))
+            L10n.language = AppLanguage.CHINESE
+            assertTrue(remote.message.contains("Esc"))
+            L10n.language = AppLanguage.KOREAN
+            assertTrue(remote.message.contains("터미널에서 Esc로"))
+
+            // A non-binary frame after handshake breaks readLoop with ProtocolViolation; Disconnected carries that cause.
+            server.cancel()
+            pipe.toClient.send(TransportMessage.Text("unexpected"))
+            var disconnected: BridgeEvent.Disconnected? = null
+            client.events.collect { if (it is BridgeEvent.Disconnected) disconnected = it }
+            val event = disconnected!!
+            assertTrue(event.cause is BridgeException.ProtocolViolation)
+            assertEquals("브리지 프로토콜 오류: expected binary frame", event.reason)
+            L10n.language = AppLanguage.ENGLISH
+            assertEquals("Bridge protocol error: expected binary frame", event.reason)
+            L10n.language = AppLanguage.CHINESE
+            assertEquals("桥接器协议错误：expected binary frame", event.reason)
+            client.close()
         }
     }
 }

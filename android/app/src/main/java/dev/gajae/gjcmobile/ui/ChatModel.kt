@@ -22,6 +22,7 @@ import dev.gajae.gjcmobile.core.SessionTranscript
 import dev.gajae.gjcmobile.core.TranscriptItem
 import dev.gajae.gjcmobile.core.bool
 import dev.gajae.gjcmobile.core.get
+import dev.gajae.gjcmobile.core.hostTurnInterruptMessage
 import dev.gajae.gjcmobile.core.promptBlocks
 import dev.gajae.gjcmobile.core.str
 import kotlinx.coroutines.CoroutineScope
@@ -404,7 +405,7 @@ class ChatModel(
                 publish()
             } else if (e.code == -32004 && e.reason == "host_turn") {
                 // Not a failure: the turn keeps running and the waiting steers reach it at its next step.
-                transcript.appendNotice(e.message ?: "")
+                transcript.appendNotice(hostTurnInterruptMessage())
                 publish()
             } else {
                 show(e)
@@ -436,7 +437,7 @@ class ChatModel(
             stopped = true
         } catch (e: BridgeException.Remote) {
             // Only the terminal can stop this turn (gjc lets a client stop only its own runs): it runs on.
-            if (e.code == -32004 && e.reason == "host_turn") transcript.appendNotice(e.message ?: "") else show(e)
+            if (e.code == -32004 && e.reason == "host_turn") transcript.appendNotice(e.userMessage()) else show(e)
         } catch (e: Exception) {
             show(e)
         } finally {

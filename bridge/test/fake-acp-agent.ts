@@ -330,6 +330,7 @@ async function handle(msg: any) {
 			return reply({});
 		}
 		case "session/delete": {
+			if (process.env.FAKE_DELAY_DELETE_MS) await Bun.sleep(Number(process.env.FAKE_DELAY_DELETE_MS));
 			if (terminalHosted.has(params.sessionId)) {
 				const owned = `ACP session ${params.sessionId} is owned by its terminal host; delete it from that session instead.`;
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${owned}`, data: { code: "operation_prohibited", details: owned } } });
@@ -551,6 +552,9 @@ async function handle(msg: any) {
 			if (params.query === "usage.get") {
 				// The first usage read finds the attachment gone, as after a session-host restart.
 				staleAttachments.add(params.sessionId);
+				if (process.env.FAKE_LATE_UPDATE_ON_STALE === "1") {
+					setTimeout(() => update(params.sessionId, { sessionUpdate: "session_info_update", _meta: { gjcPhase: "working", running: true } }), 25);
+				}
 				return reply({ type: "query_response", id: "q", ok: false, error: { code: "internal", message: "SDK session attachment is stale." } });
 			}
 			if (params.query === "queue.messages.list")

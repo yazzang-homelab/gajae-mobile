@@ -29,6 +29,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.AddCircle
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Create
 import androidx.compose.material.icons.filled.Menu
@@ -69,6 +70,7 @@ import dev.gajae.gjcmobile.core.AttachmentLimits
 import dev.gajae.gjcmobile.core.PhotoCannotShrink
 import dev.gajae.gjcmobile.core.AttachmentTooLarge
 import dev.gajae.gjcmobile.core.PendingAttachment
+import dev.gajae.gjcmobile.core.remoteErrorMessage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -127,7 +129,10 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
     var editingCwd by remember { mutableStateOf(false) }
     var cwdDraft by remember { mutableStateOf("") }
     var attachments by remember { mutableStateOf<List<PendingAttachment>>(emptyList()) }
+    var ephemeral by remember(connection.host.hostId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
+    val ephemeralSupported = connection.info?.ephemeralSessions == true
+    LaunchedEffect(ephemeralSupported) { if (!ephemeralSupported) ephemeral = false }
     val effectiveCwd = connection.host.newChatCwd(explicit = connection.draftCwd, bridgeDefault = connection.info?.defaultCwd)
     val canSend = (draft.isNotBlank() || attachments.isNotEmpty()) && !starting && connection.status == HostConnection.Status.Connected
 
@@ -137,8 +142,9 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
         error = null
         scope.launch {
             try {
-                val chat = connection.createSession(effectiveCwd.ifEmpty { null })
+                val chat = connection.createSession(effectiveCwd.ifEmpty { null }, ephemeral = ephemeral)
                 connection.draftCwd = null // a path picked for this chat does not carry over to the next one
+                ephemeral = false
                 chat.draft = draft.trim()
                 chat.attachments = attachments
                 draft = ""
@@ -167,6 +173,49 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
                 style = MaterialTheme.typography.labelMedium, fontFamily = FontFamily.Monospace, color = Palette.muted, maxLines = 1,
                 modifier = Modifier.card().clickable { cwdDraft = effectiveCwd; editingCwd = true }.padding(horizontal = 10.dp, vertical = 6.dp),
             )
+            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    modifier = Modifier
+                        .card(stroke = if (ephemeral) Palette.strawGold else Palette.shellLine)
+                        .clickable(enabled = !starting) {
+                            if (ephemeralSupported) {
+                                ephemeral = !ephemeral
+                                error = null
+                            } else if (connection.status == HostConnection.Status.Connected) {
+                                error = remoteErrorMessage("ephemeral_unsupported", "")
+                            }
+                        }
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                ) {
+                    if (ephemeral) {
+                        Icon(Icons.Filled.Check, contentDescription = null, tint = Palette.strawGold, modifier = Modifier.size(14.dp))
+                    }
+                    Text(
+                        if (ephemeral) {
+                            tr("임시 채팅 · 기록 저장 안 함", "Temporary chat · not saved", "临时聊天 · 不保存记录")
+                        } else if (connection.status == HostConnection.Status.Connected && !ephemeralSupported) {
+                            tr("임시 채팅 (호스트 미지원)", "Temporary chat (unsupported)", "临时聊天（主机不支持）")
+                        } else {
+                            tr("임시 채팅", "Temporary chat", "临时聊天")
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = if (ephemeral) Palette.strawGold else Palette.muted,
+                    )
+                }
+                if (ephemeral) {
+                    Text(
+                        tr(
+                            "이 대화의 gjc 세션 트랜스크립트를 저장하지 않습니다. 앱 재시작·연결 종료 시 복구할 수 없습니다.",
+                            "Does not save a gjc session transcript for this chat. It cannot be recovered after app restart or disconnect.",
+                            "不会保存此聊天的 gjc 会话记录。重启应用或断开后无法恢复。",
+                        ),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Palette.muted,
+                    )
+                }
+            }
             val recent = connection.sessions.take(5)
             if (recent.isNotEmpty()) {
                 Column(Modifier.fillMaxWidth().card().padding(12.dp)) {

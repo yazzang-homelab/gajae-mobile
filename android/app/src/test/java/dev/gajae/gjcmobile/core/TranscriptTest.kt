@@ -131,4 +131,31 @@ class TranscriptTest {
         assertTrue(call.hostAsk)
         assertEquals("pending", call.status)
     }
+
+    @Test
+    fun ephemeralAgentExitAndTurnEndMarkUnrecoverableWithoutRestartPromise() {
+        val normal = SessionTranscript()
+        normal.apply(u(1, """{"sessionUpdate":"x_gjcm_agent_exit","code":1}"""))
+        assertFalse(normal.ephemeralUnrecoverable)
+        val normalNotice = (normal.items.single().kind as TranscriptItem.Kind.Notice).text
+        assertTrue(normalNotice.contains("다시 시작"))
+
+        val ephExit = SessionTranscript()
+        ephExit.apply(u(1, """{"sessionUpdate":"x_gjcm_agent_exit","code":1,"ephemeralUnrecoverable":true}"""))
+        assertTrue(ephExit.ephemeralUnrecoverable)
+        val ephNotice = (ephExit.items.single().kind as TranscriptItem.Kind.Notice).text
+        assertTrue(ephNotice.contains("복구할 수 없습니다"))
+        assertFalse(ephNotice.contains("다시 시작"))
+
+        val ephTurn = SessionTranscript()
+        ephTurn.apply(u(1, """{"sessionUpdate":"x_gjcm_turn_end","stopReason":"error","code":"ephemeral_session_unrecoverable","error":"gone"}"""))
+        assertTrue(ephTurn.ephemeralUnrecoverable)
+
+        val midTurn = SessionTranscript()
+        midTurn.markRunning()
+        assertTrue(midTurn.running)
+        midTurn.markEphemeralUnrecoverable()
+        assertFalse(midTurn.running)
+        assertTrue(midTurn.ephemeralUnrecoverable)
+    }
 }

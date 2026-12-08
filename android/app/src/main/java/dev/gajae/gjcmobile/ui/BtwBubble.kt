@@ -89,10 +89,12 @@ private fun Header(chat: ChatModel, conversation: BtwConversation) {
             Text(tr("/btw 사이드 대화", "/btw side conversation", "/btw 旁路对话"), style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold, color = Palette.cream)
             Text(tr("본 대화를 참고하지만 기록에는 남지 않습니다", "Uses the main conversation but is not saved to it", "参考主对话，但不会保存到其中"), style = MaterialTheme.typography.labelSmall, color = Palette.muted)
         }
-        OutlinedButton(
-            onClick = { chat.launchForkBtw() },
-            enabled = conversation.hasAnswer && !conversation.isPending && !chat.sending,
-        ) { Text(if (chat.sending) tr("포크 중…", "Forking…", "正在分叉…") else tr("포크", "Fork", "分叉"), color = Palette.strawGold) }
+        if (!chat.ephemeral) {
+            OutlinedButton(
+                onClick = { chat.launchForkBtw() },
+                enabled = conversation.hasAnswer && !conversation.isPending && !chat.sending,
+            ) { Text(if (chat.sending) tr("포크 중…", "Forking…", "正在分叉…") else tr("포크", "Fork", "分叉"), color = Palette.strawGold) }
+        }
         IconButton(onClick = { chat.closeBtw() }) { Icon(Icons.Filled.Close, contentDescription = tr("사이드 대화 닫기", "Close side conversation", "关闭旁路对话"), tint = Palette.muted) }
     }
 }

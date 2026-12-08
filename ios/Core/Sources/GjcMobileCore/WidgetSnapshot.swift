@@ -39,9 +39,11 @@ public struct WidgetHost: Codable, Equatable, Sendable {
         waiting: [PermissionRequest],
         now: Date
     ) -> WidgetHost {
-        let waitingBySession = Dictionary(grouping: waiting, by: \.sessionId).mapValues(\.count)
+        let persistentSessions = sessions.filter { !$0.isEphemeral }
+        let persistentWaiting = waiting.filter { !$0.isEphemeral }
+        let waitingBySession = Dictionary(grouping: persistentWaiting, by: \.sessionId).mapValues(\.count)
         let before = Dictionary((previous?.sessions ?? []).map { ($0.sessionId, $0) }, uniquingKeysWith: { first, _ in first })
-        let listed = sessions.map { summary -> WidgetSession in
+        let listed = persistentSessions.map { summary -> WidgetSession in
             let running = summary.running == true
             let prior = before[summary.sessionId]
             let endedAt: Date? = if running { nil } else if prior?.running == true { now } else { prior?.endedAt }

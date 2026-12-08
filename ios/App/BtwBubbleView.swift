@@ -39,10 +39,12 @@ struct BtwBubbleView: View {
                 Text("본 대화를 참고하지만 기록에는 남지 않습니다").font(.caption2).foregroundStyle(Palette.muted)
             }
             Spacer()
-            Button { Task { await chat.forkBtw() } } label: { Label("포크", systemImage: "arrow.triangle.branch") }
-                .font(.caption).buttonStyle(.bordered).tint(Palette.strawGold)
-                .disabled(!conversation.hasAnswer || conversation.isPending || chat.sending)
-                .accessibilityHint("세션을 복제하고 이 대화를 새 세션의 입력창에 넣습니다")
+            if !chat.ephemeral {
+                Button { Task { await chat.forkBtw() } } label: { Label("포크", systemImage: "arrow.triangle.branch") }
+                    .font(.caption).buttonStyle(.bordered).tint(Palette.strawGold)
+                    .disabled(!conversation.hasAnswer || conversation.isPending || chat.sending)
+                    .accessibilityHint("세션을 복제하고 이 대화를 새 세션의 입력창에 넣습니다")
+            }
             Button { withAnimation(.easeOut(duration: 0.15)) { chat.closeBtw() } } label: {
                 Image(systemName: "xmark.circle.fill").font(.title3).foregroundStyle(Palette.muted)
             }

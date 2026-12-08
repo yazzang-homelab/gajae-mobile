@@ -18,7 +18,22 @@ struct ChatView: View {
                 }
                 .padding(.horizontal).padding(.top, 8)
             }
-            composer
+            if chat.unrecoverable {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("이 임시 세션은 연결이 끊겨 복구할 수 없습니다.")
+                        .font(.footnote)
+                        .foregroundStyle(Palette.cream)
+                    Button("새 채팅 시작") { chat.startFreshChatAfterUnrecoverable() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(Palette.gajaeRed)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(12)
+                .card(stroke: Palette.gajaeRed)
+                .padding(.horizontal).padding(.vertical, 8)
+            } else {
+                composer
+            }
         }
         .background(Palette.ink)
         .overlay {
@@ -39,6 +54,7 @@ struct ChatView: View {
             ToolbarItem(placement: .principal) { titleButton }
             ToolbarItemGroup(placement: .primaryAction) {
                 Button { Task { await chat.perform(.showInfo(.context)) } } label: { ContextRing(context: chat.context) }
+                    .disabled(chat.unrecoverable)
                     .accessibilityHint("컨텍스트와 사용량 보기")
                 SessionMenu(chat: chat)
             }
@@ -68,18 +84,35 @@ struct ChatView: View {
     }
 
     private var titleButton: some View {
-        Button { Task { await chat.perform(.showInfo(.session)) } } label: {
+        Button {
+            guard !chat.unrecoverable else { return }
+            Task { await chat.perform(.showInfo(.session)) }
+        } label: {
             VStack(spacing: 0) {
-                Text(chat.title).font(.subheadline.weight(.semibold)).foregroundStyle(Palette.cream).lineLimit(1)
                 HStack(spacing: 4) {
-                    Circle().fill(chat.connected ? Palette.visorGreen : Palette.gajaeRed).frame(width: 6, height: 6)
-                    Text(chat.configOption(.model)?.currentChoiceName ?? displayPath(chat.cwd))
+                    if chat.ephemeral {
+                        Text("임시")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(chat.unrecoverable ? Palette.gajaeRed : Palette.strawGold)
+                    }
+                    Text(chat.title).font(.subheadline.weight(.semibold)).foregroundStyle(Palette.cream).lineLimit(1)
+                }
+                HStack(spacing: 4) {
+                    Circle().fill(chat.connected && !chat.unrecoverable ? Palette.visorGreen : Palette.gajaeRed).frame(width: 6, height: 6)
+                    Text(subtitle)
                         .font(.caption2).foregroundStyle(Palette.muted).lineLimit(1)
                 }
             }
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(chat.title), \(chat.connected ? "연결됨" : "연결 끊김")")
+        .accessibilityLabel("\(chat.title), \(chat.unrecoverable ? "종료됨" : (chat.connected ? "연결됨" : "연결 끊김"))")
+    }
+
+    private var subtitle: String {
+        let detail = chat.configOption(.model)?.currentChoiceName ?? displayPath(chat.cwd)
+        if chat.unrecoverable { return "종료됨 · 복구 불가" }
+        if chat.ephemeral { return "트랜스크립트 저장 안 함 · \(detail)" }
+        return detail
     }
 
     private var transcript: some View {
@@ -421,11 +454,12 @@ struct SessionMenu: View {
                 Button { Task { await chat.perform(.pickConfig(.model)) } } label: {
                     Label(modelSummary, systemImage: "cpu")
                 }
+                .disabled(chat.unrecoverable)
                 // gjc TUI Ctrl+T: each tap flips between showing reasoning in full and folding it away.
                 Button { showThinking.toggle() } label: {
                     Label(showThinking ? "추론 보기: 켬" : "추론 보기: 끔", systemImage: showThinking ? "brain.filled.head.profile" : "brain.head.profile")
                 }
-                if let mode = chat.configOption(.mode), !mode.choices.isEmpty {
+                if let mode = chat.configOption(.mode), !mode.choices.isEmpty, !chat.unrecoverable {
                     Button { Task { await chat.perform(.pickConfig(.mode)) } } label: {
                         Label("\(mode.name): \(mode.currentChoiceName ?? "-")", systemImage: "switch.2")
                     }
@@ -433,34 +467,45 @@ struct SessionMenu: View {
                 Button { Task { await chat.setFast(!(chat.fastMode ?? false)) } } label: {
                     Label(chat.fastMode == true ? "빠른 모드: 켬" : "빠른 모드: 끔", systemImage: chat.fastMode == true ? "hare.fill" : "hare")
                 }
+                .disabled(chat.unrecoverable)
                 // Each tap moves to the next mode, like the TUI's mode-cycling hotkeys.
-                if let mode = chat.permissionMode {
+                if let mode = chat.permissionMode, !chat.unrecoverable {
                     Button { Task { await chat.cyclePermissionMode() } } label: {
                         Label("권한모드: \(mode.label)", systemImage: mode.symbol)
                     }
                 }
             }
-            Section {
-                action("컨텍스트·사용량", "gauge.with.dots.needle.33percent", .showInfo(.context))
-                action("할 일", "checklist", .showInfo(.todos))
-                action("목표", "target", .showInfo(.goal))
-                action("백그라운드 작업", "gearshape.2", .showInfo(.jobs))
+            if !chat.unrecoverable {
+                Section {
+                    action("컨텍스트·사용량", "gauge.with.dots.needle.33percent", .showInfo(.context))
+                    action("할 일", "checklist", .showInfo(.todos))
+                    action("목표", "target", .showInfo(.goal))
+                    action("백그라운드 작업", "gearshape.2", .showInfo(.jobs))
+                }
             }
             Section {
-                action("압축", "arrow.down.right.and.arrow.up.left", .control(op: "compaction.run", input: [:], confirm: false, notice: "컨텍스트를 압축했습니다."))
-                action("이름 바꾸기", "pencil", .askRename)
-                action("포크", "arrow.triangle.branch", .forkSession)
+                if !chat.unrecoverable {
+                    action("압축", "arrow.down.right.and.arrow.up.left", .control(op: "compaction.run", input: [:], confirm: false, notice: "컨텍스트를 압축했습니다."))
+                }
+                if !chat.ephemeral, !chat.unrecoverable {
+                    action("이름 바꾸기", "pencil", .askRename)
+                    action("포크", "arrow.triangle.branch", .forkSession)
+                }
                 action("새 세션", "square.and.pencil", .newSession)
                 action("마지막 답변 복사", "doc.on.doc", .copyLastAnswer)
                 action("대화 공유", "square.and.arrow.up", .shareTranscript)
-                action("HTML 내보내기(호스트)", "doc.richtext", .control(op: "session.export_html", input: [:], confirm: false, notice: "HTML로 내보냈습니다."))
+                if !chat.ephemeral, !chat.unrecoverable {
+                    action("HTML 내보내기(호스트)", "doc.richtext", .control(op: "session.export_html", input: [:], confirm: false, notice: "HTML로 내보냈습니다."))
+                }
             }
             Section {
-                Button(role: .destructive) { Task { await chat.perform(.control(op: "context.clear", input: [:], confirm: true, notice: "컨텍스트를 비웠습니다.")) } } label: {
-                    Label("컨텍스트 비우기", systemImage: "eraser")
+                if !chat.unrecoverable {
+                    Button(role: .destructive) { Task { await chat.perform(.control(op: "context.clear", input: [:], confirm: true, notice: "컨텍스트를 비웠습니다.")) } } label: {
+                        Label("컨텍스트 비우기", systemImage: "eraser")
+                    }
                 }
                 Button(role: .destructive) { Task { await chat.perform(.deleteSession) } } label: {
-                    Label("세션 삭제", systemImage: "trash")
+                    Label(chat.ephemeral ? "임시 채팅 종료" : "세션 삭제", systemImage: chat.ephemeral ? "xmark.circle" : "trash")
                 }
                 .disabled(chat.running)
             }
@@ -468,7 +513,7 @@ struct SessionMenu: View {
         } label: {
             Image(systemName: "ellipsis.circle")
         }
-        .disabled(!chat.connected)
+        .disabled(!chat.connected && !chat.unrecoverable)
         .accessibilityLabel("세션 메뉴")
     }
 

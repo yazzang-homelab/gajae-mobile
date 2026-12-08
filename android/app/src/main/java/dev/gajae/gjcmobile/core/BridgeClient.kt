@@ -183,6 +183,21 @@ fun remoteErrorMessage(reason: String?, detail: String): String = when (reason) 
         "A model profile is active, so change role models with /model on the host.",
         "已启用模型配置文件，请在主机上使用 /model 更改角色模型。",
     )
+    "ephemeral_unsupported" -> tr(
+        "이 호스트의 gjc 또는 브리지가 임시 세션을 지원하지 않습니다. gjc와 브리지를 최신 버전으로 업데이트하세요.",
+        "This host's gjc or bridge does not support temporary sessions. Update gjc and the bridge to the latest version.",
+        "此主机的 gjc 或桥接器不支持临时会话。请将 gjc 和桥接器更新到最新版本。",
+    )
+    "ephemeral_session_unrecoverable" -> tr(
+        "임시 세션이 종료되어 복구할 수 없습니다. 새 채팅을 시작하세요.",
+        "This temporary session ended and cannot be recovered. Start a new chat.",
+        "此临时会话已结束，无法恢复。请开始新聊天。",
+    )
+    "ephemeral_operation_unsupported" -> tr(
+        "임시 세션은 저장된 기록이 없어 이 작업을 지원하지 않습니다.",
+        "Temporary sessions do not have a saved transcript, so this action is not supported.",
+        "临时会话没有已保存的记录，因此不支持此操作。",
+    )
     else -> detail
 }
 
@@ -462,12 +477,16 @@ class BridgeClient private constructor(private val transport: FrameTransport) {
         if (cursor != null) put("cursor", cursor)
     }))
 
-    suspend fun newSession(cwd: String?) = OpenSnapshot.from(request("session.new", buildJsonObject { if (cwd != null) put("cwd", cwd) }))
+    suspend fun newSession(cwd: String?, ephemeral: Boolean = false) = OpenSnapshot.from(request("session.new", buildJsonObject {
+        if (cwd != null) put("cwd", cwd)
+        if (ephemeral) put("ephemeral", true)
+    }))
 
-    suspend fun openSession(sessionId: String, cwd: String?, afterSeq: Int) = OpenSnapshot.from(request("session.open", buildJsonObject {
+    suspend fun openSession(sessionId: String, cwd: String?, afterSeq: Int, ephemeral: Boolean = false) = OpenSnapshot.from(request("session.open", buildJsonObject {
         put("sessionId", sessionId)
         put("afterSeq", afterSeq)
         if (cwd != null) put("cwd", cwd)
+        if (ephemeral) put("ephemeral", true)
     }))
 
     suspend fun forkSession(sessionId: String) = OpenSnapshot.from(request("session.fork", buildJsonObject { put("sessionId", sessionId) }))

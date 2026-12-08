@@ -62,7 +62,17 @@ public enum BridgeError: Error, Equatable, LocalizedError {
             case "pairing_busy": return "호스트가 다른 페어링을 처리하는 중입니다. 잠시 후 다시 시도하세요."
             default: return "\(message) (\(code))"
             }
-        case let .remote(_, message, _): return message
+        case let .remote(_, message, reason):
+            switch reason {
+            case "ephemeral_unsupported":
+                return "이 호스트의 gjc 또는 브리지가 임시 세션을 지원하지 않습니다. gjc와 브리지를 최신 버전으로 업데이트하세요."
+            case "ephemeral_session_unrecoverable":
+                return "임시 세션이 종료되어 복구할 수 없습니다. 새 채팅을 시작하세요."
+            case "ephemeral_operation_unsupported":
+                return message.isEmpty ? "임시 세션은 저장된 기록이 없어 이 작업을 지원하지 않습니다." : message
+            default:
+                return message
+            }
         case let .protocolViolation(detail): return "브리지 프로토콜 오류: \(detail)"
         case .disconnected: return "호스트와 연결이 끊겼습니다."
         case .noReachableEndpoint: return "호스트에 연결할 수 없습니다. 같은 네트워크 또는 Tailscale에 연결돼 있는지 확인하세요."
@@ -288,13 +298,17 @@ public extension BridgeClient {
         return try await request("sdk.control", .object(params))["result"] ?? .null
     }
 
-    func newSession(cwd: String?) async throws -> OpenSnapshot {
-        try await request("session.new", cwd.map { ["cwd": .string($0)] } ?? [:], as: OpenSnapshot.self)
+    func newSession(cwd: String?, ephemeral: Bool = false) async throws -> OpenSnapshot {
+        var params: [String: JSONValue] = [:]
+        if let cwd { params["cwd"] = .string(cwd) }
+        if ephemeral { params["ephemeral"] = .bool(true) }
+        return try await request("session.new", .object(params), as: OpenSnapshot.self)
     }
 
-    func openSession(_ sessionId: String, cwd: String?, afterSeq: Int) async throws -> OpenSnapshot {
+    func openSession(_ sessionId: String, cwd: String?, afterSeq: Int, ephemeral: Bool = false) async throws -> OpenSnapshot {
         var params: [String: JSONValue] = ["sessionId": .string(sessionId), "afterSeq": .number(Double(afterSeq))]
         if let cwd { params["cwd"] = .string(cwd) }
+        if ephemeral { params["ephemeral"] = .bool(true) }
         return try await request("session.open", .object(params), as: OpenSnapshot.self)
     }
 

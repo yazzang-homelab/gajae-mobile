@@ -40,7 +40,7 @@ class BridgeClientTest {
     private val hostPublic = X25519.publicFromPrivate(hostPrivate)
 
     /** Server half: verifies pairing (if any), answers welcome, then echoes requests and emits one event. */
-    private fun CoroutineScope.serve(pipe: Pipe, knownDevice: Boolean, pairingSecret: ByteArray? = null) = launch(Dispatchers.Default) {
+    private fun CoroutineScope.serve(pipe: Pipe, knownDevice: Boolean, pairingSecret: ByteArray? = null, ephemeralMode: Boolean = false) = launch(Dispatchers.Default) {
         val hello = parseJson((pipe.toServer.receive() as TransportMessage.Text).text)
         val deviceKey = B64Url.decode(hello["deviceKey"].str!!)!!
         val clientEph = B64Url.decode(hello["eph"].str!!)!!
@@ -81,6 +81,30 @@ class BridgeClientTest {
                         put("code", -32004); put("message", "터미널 턴")
                         put("data", buildJsonObject { put("code", "host_turn") })
                     })
+                }
+                "host.info" -> if (ephemeralMode) {
+                    parseJson("""{"id":${req["id"].int},"r":{"hostName":"pve","defaultCwd":"/w","bridgeVersion":"0.1.7","ephemeralSessions":true}}""")
+                } else {
+                    buildJsonObject { put("id", req["id"].int!!); put("r", buildJsonObject { put("echo", req["m"].str!!) }) }
+                }
+                "session.new" -> {
+                    val eph = req["p"]["ephemeral"].bool == true
+                    parseJson("""{"id":${req["id"].int},"r":{"sessionId":"${if (eph) "eph-1" else "norm-1"}","cwd":"/w","configOptions":[],"running":false,"seq":0,"reset":true,"updates":[],"permissions":[],"ephemeral":$eph}}""")
+                }
+                "session.open" -> {
+                    val eph = req["p"]["ephemeral"].bool == true
+                    if (eph && req["p"]["sessionId"].str == "dead-eph") {
+                        buildJsonObject {
+                            put("id", req["id"].int!!)
+                            put("e", buildJsonObject {
+                                put("code", -32022)
+                                put("message", "gone")
+                                put("data", buildJsonObject { put("code", "ephemeral_session_unrecoverable") })
+                            })
+                        }
+                    } else {
+                        parseJson("""{"id":${req["id"].int},"r":{"sessionId":"${req["p"]["sessionId"].str}","cwd":"/w","configOptions":[],"running":false,"seq":1,"reset":false,"updates":[],"permissions":[],"ephemeral":$eph}}""")
+                    }
                 }
                 "permission.list" -> parseJson(
                     """{"id":${req["id"].int},"r":{"requests":[{"requestId":"r1","sessionId":"s2","toolCall":{"title":"ask"},"options":[]}]}}""",
@@ -437,6 +461,43 @@ class BridgeClientTest {
             assertEquals("Bridge protocol error: expected binary frame", event.reason)
             L10n.language = AppLanguage.CHINESE
             assertEquals("桥接器协议错误：expected binary frame", event.reason)
+            client.close()
+        }
+    }
+
+    @Test
+    fun ephemeralSessionWireContractAndUnrecoverableError() = runBlocking {
+        withTimeout(10_000) {
+            val pipe = Pipe()
+            val server = serve(pipe, knownDevice = true, ephemeralMode = true)
+            val client = BridgeClient.connect(pipe, DeviceIdentity(), hostPublic, "test")
+
+            val info = client.hostInfo()
+            assertTrue(info.ephemeralSessions)
+            assertFalse(HostInfo.from(parseJson("""{"hostName":"old","defaultCwd":"/","bridgeVersion":"0.1.6"}""")).ephemeralSessions)
+
+            val normal = client.newSession("/w")
+            assertFalse(normal.ephemeral)
+            val eph = client.newSession("/w", ephemeral = true)
+            assertTrue(eph.ephemeral)
+            assertEquals("eph-1", eph.sessionId)
+
+            val reopened = client.openSession("eph-1", "/w", 0, ephemeral = true)
+            assertTrue(reopened.ephemeral)
+
+            val err = try {
+                client.openSession("dead-eph", "/w", 0, ephemeral = true)
+                fail("expected ephemeral_session_unrecoverable")
+                throw AssertionError()
+            } catch (e: BridgeException.Remote) {
+                e
+            }
+            assertEquals(-32022, err.code)
+            assertEquals("ephemeral_session_unrecoverable", err.reason)
+            L10n.language = AppLanguage.ENGLISH
+            assertTrue(err.message.contains("cannot be recovered"))
+
+            server.cancel()
             client.close()
         }
     }

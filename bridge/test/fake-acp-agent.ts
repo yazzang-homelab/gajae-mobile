@@ -79,7 +79,10 @@ const stateFile = process.env.FAKE_ACP_STATE;
 const sessions = new Map<string, string[]>(
 	stateFile && fs.existsSync(stateFile) ? Object.entries(JSON.parse(fs.readFileSync(stateFile, "utf8"))) : [],
 ); // sessionId → history texts
-const persist = () => stateFile && fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(sessions)));
+const ephemeralSessions = new Set<string>();
+const failedEphemeral = new Set<string>();
+const persist = () =>
+	stateFile && fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries([...sessions].filter(([id]) => !ephemeralSessions.has(id)))));
 // Mirrors gjc's saved transcript layout (<agentDir>/sessions/<bucket>/<stamp>_<id>.jsonl, header record
 // first) that the bridge lists for resume. Like gjc, nothing is written until the first prompt.
 const agentDir = process.env.GJCM_FAKE_AGENT_DIR;
@@ -226,14 +229,29 @@ async function handle(msg: any) {
 	const reply = (result: unknown) => write({ jsonrpc: "2.0", id, result });
 	switch (method) {
 		case "initialize":
-			return reply({ protocolVersion: 1, agentInfo: { name: "fake-gjc", version: String(process.pid) }, authMethods: [], agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } } });
+			return reply({
+				protocolVersion: 1,
+				...(process.env.FAKE_EPHEMERAL_UNSUPPORTED === "1" ? {} : { _meta: { gjc: { ephemeralSessions: true } } }),
+				agentInfo: { name: "fake-gjc", version: String(process.pid) },
+				authMethods: [],
+				agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
+			});
 		case "session/new": {
+			const meta = params?._meta?.gjc;
+			if (meta && Object.hasOwn(meta, "ephemeral") && typeof meta.ephemeral !== "boolean") {
+				return write({ jsonrpc: "2.0", id, error: { code: -32602, message: "ACP _meta.gjc.ephemeral must be a boolean.", data: { code: "invalid_input" } } });
+			}
+			const ephemeral = meta?.ephemeral === true;
+			if (ephemeral && process.env.FAKE_EPHEMERAL_BROKER_UNSUPPORTED === "1") {
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: The broker does not support ephemeral sessions.", data: { code: "ephemeral_unsupported" } } });
+			}
 			const sessionId = `s${sessions.size + 1}`;
 			sessions.set(sessionId, []);
 			sessionCwds.set(sessionId, params.cwd);
 			attached.add(sessionId);
 			permissionModes.delete(sessionId);
-			persist();
+			if (ephemeral) ephemeralSessions.add(sessionId);
+			else persist();
 			// Like gjc's ACP session host, publish the SDK endpoint (it stays behind after session/close): the tmux tests,
 			// whose cwd is a scratch dir, check that a new window is never taken for it.
 			const sdkDir = path.join(params.cwd, ".gjc", "state", "sdk");
@@ -246,6 +264,10 @@ async function handle(msg: any) {
 			return;
 		}
 		case "session/load": {
+			if (ephemeralSessions.has(params.sessionId)) {
+				const msg = `ACP temporary session ${params.sessionId} cannot be loaded or resumed.`;
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${msg}`, data: { code: "operation_prohibited", details: msg } } });
+			}
 			if (failNextLoad.delete(params.sessionId))
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: load failed" } });
 			if (params.sessionId === "broker-lost")
@@ -280,6 +302,10 @@ async function handle(msg: any) {
 			return reply({ configOptions });
 		}
 		case "session/fork": {
+			if (ephemeralSessions.has(params.sessionId)) {
+				const missing = `Saved ACP session does not exist: ${params.sessionId}`;
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${missing}`, data: { code: "not_found", details: missing } } });
+			}
 			const source = sessions.get(params.sessionId);
 			if (!source) return write({ jsonrpc: "2.0", id, error: { code: -32002, message: "not found" } });
 			const sessionId = `s${sessions.size + 1}`;
@@ -316,6 +342,8 @@ async function handle(msg: any) {
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${pending}`, data: { code: "cleanup_pending", details: pending } } });
 			}
 			sessions.delete(params.sessionId);
+			ephemeralSessions.delete(params.sessionId);
+			failedEphemeral.delete(params.sessionId);
 			persist();
 			if (agentDir) fs.rmSync(`${agentDir}/sessions/v2-fake/2026-10-21T00-00-00-000Z_${params.sessionId}.jsonl`, { force: true });
 			return reply({});
@@ -426,9 +454,17 @@ async function handle(msg: any) {
 				await new Promise<void>(resolve => cancellable.set(sid, resolve));
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: Prompt preflight was cancelled before execution." } });
 			}
+			if (ephemeralSessions.has(sid) && (failedEphemeral.has(sid) || texts.join(" ").includes("__ephemeral_unrecoverable__"))) {
+				attached.delete(sid);
+				failedEphemeral.add(sid);
+				const detail = "ACP temporary session cannot be recovered after transport failure.";
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${detail}`, data: { code: "ephemeral_session_unrecoverable", details: detail } } });
+			}
 			sessions.get(sid)?.push(texts.join("\n"));
-			persist();
-			saveTranscript(sid, sessionCwds.get(sid) ?? "/tmp");
+			if (!ephemeralSessions.has(sid)) {
+				persist();
+				saveTranscript(sid, sessionCwds.get(sid) ?? "/tmp");
+			}
 			for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
 			if (texts.join(" ") === "crash") process.exit(3);
 			// "malformed" stands for a gjc that writes lines outside the protocol before its real reply.

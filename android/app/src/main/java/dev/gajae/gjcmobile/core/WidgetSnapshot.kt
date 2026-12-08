@@ -47,9 +47,11 @@ data class WidgetHost(
             waiting: List<PermissionRequest>,
             now: Instant,
         ): WidgetHost {
-            val waitingBySession = waiting.groupingBy { it.sessionId }.eachCount()
+            val persistentSessions = sessions.filter { !it.ephemeral }
+            val persistentWaiting = waiting.filter { !it.ephemeral }
+            val waitingBySession = persistentWaiting.groupingBy { it.sessionId }.eachCount()
             val before = previous?.sessions.orEmpty().associateBy { it.sessionId }
-            val listed = sessions.map { summary ->
+            val listed = persistentSessions.map { summary ->
                 val running = summary.running == true
                 val prior = before[summary.sessionId]
                 WidgetSession(

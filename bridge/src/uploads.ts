@@ -108,6 +108,17 @@ export class UploadStore {
 		}
 	}
 
+	/** Deletes all active and committed uploads belonging to a session (used when an ephemeral session ends). */
+	removeSession(sessionId: string): void {
+		if (!SESSION_ID.test(sessionId)) return;
+		for (const upload of this.#active.values()) {
+			if (upload.sessionId !== sessionId) continue;
+			fs.rmSync(upload.tmpPath, { force: true });
+			this.#active.delete(upload.id);
+		}
+		fs.rmSync(path.join(this.#root, sessionId), { recursive: true, force: true });
+	}
+
 	#owned(ownerId: string, uploadId: string): ActiveUpload {
 		const upload = this.#active.get(uploadId);
 		if (!upload || upload.ownerId !== ownerId) throw new AcpError(-32014, "unknown upload");

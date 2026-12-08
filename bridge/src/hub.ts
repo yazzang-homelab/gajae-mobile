@@ -251,6 +251,8 @@ export interface SessionStatus {
 	queued: QueuedMessage[];
 	/** True for an in-memory ephemeral session so phones skip OS notifications and widget caching. */
 	ephemeral?: boolean;
+	/** True once an ephemeral session died and cannot be recovered, so off-screen chats update immediately. */
+	unrecoverable?: boolean;
 }
 
 /** A tmux session's permission approval channel as the bridge follows it (see `SessionHub.#enableChannel`). */
@@ -502,12 +504,15 @@ export class SessionHub {
 			state.loaded = false;
 			state.channel = undefined;
 			if (state.ephemeral) {
+				if (state.unrecoverable) continue;
 				state.unrecoverable = true;
 				const wasRunning = state.running;
 				state.running = false;
 				if (wasRunning || this.#hasSubscribers(state.sessionId)) {
 					this.#append(state, { sessionUpdate: AGENT_EXIT, code, stderrTail: acp.stderrTail.slice(-2000), ephemeralUnrecoverable: true });
 				}
+				// When idle/backgrounded, #append does not flip throughput.active or notify unsubscribed owners; push status explicitly.
+				if (!wasRunning) this.#publishStatus(state);
 			} else if (state.running) {
 				state.running = false;
 				state.phoneTurnCut = state.inTmux;
@@ -1219,6 +1224,46 @@ export class SessionHub {
 		return false;
 	}
 
+	#isEphemeralOwner(clientId: string | undefined, state: SessionState | undefined): boolean {
+		if (!state?.ephemeral || state.ownerDevice === undefined || clientId === undefined) return true;
+		const caller = this.#clients.get(clientId)?.client.device ?? clientId;
+		return caller === state.ownerDevice;
+	}
+
+	/** Fails closed without revealing existence when a different paired device targets an owned ephemeral session. */
+	#assertEphemeralAccess(clientId: string | undefined, state: SessionState | undefined, sessionId: string, requestedEphemeral = false): void {
+		if (this.#isEphemeralOwner(clientId, state)) return;
+		if (requestedEphemeral) throw ephemeralUnrecoverable();
+		throw new AcpError(-32002, `Unknown session ${sessionId}`);
+	}
+
+	assertSessionAccess(clientId: string, sessionId: string): void {
+		this.#assertEphemeralAccess(clientId, this.#sessions.get(sessionId), sessionId);
+	}
+
+	isEphemeral(sessionId: string): boolean {
+		return this.#sessions.get(sessionId)?.ephemeral === true;
+	}
+
+	#cancelPermissionsForSession(state: SessionState): void {
+		for (const permission of [...this.#permissions.values()]) {
+			if (permission.sessionId !== state.sessionId) continue;
+			this.#permissions.delete(permission.requestId);
+			permission.resolve({ outcome: "cancelled" });
+			this.#broadcastSession(state, "permission.resolved", { requestId: permission.requestId, sessionId: state.sessionId });
+		}
+	}
+
+	#markEphemeralLost(state: SessionState): AcpError {
+		state.loaded = false;
+		state.unrecoverable = true;
+		state.running = false;
+		state.hostRunning = false;
+		this.#cancelPermissionsForSession(state);
+		this.#publishStatus(state);
+		return ephemeralUnrecoverable();
+	}
+
 	// ── phone-facing operations ──────────────────────────────────────────────
 
 	async hostInfo() {
@@ -1347,6 +1392,7 @@ export class SessionHub {
 			throw new AcpError(-32602, "ephemeral must be a boolean", { code: "invalid_input" });
 		}
 		const existing = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, existing, params.sessionId, params.ephemeral === true);
 		if (existing?.unrecoverable || ((existing?.ephemeral || params.ephemeral === true) && !existing?.loaded)) {
 			throw ephemeralUnrecoverable();
 		}
@@ -1417,7 +1463,9 @@ export class SessionHub {
 
 	/** Copies a saved session into a new one and opens it (gjc replays the copied history on load). */
 	async forkSession(clientId: string, params: { sessionId: string; cwd?: string }): Promise<OpenSnapshot> {
-		if (this.#sessions.get(params.sessionId)?.ephemeral) throw ephemeralOperationUnsupported("포크");
+		const existing = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, existing, params.sessionId);
+		if (existing?.ephemeral) throw ephemeralOperationUnsupported("포크");
 		const acp = await this.agent();
 		const cwd = params.cwd ?? this.#sessions.get(params.sessionId)?.cwd ?? this.#saved.find(params.sessionId)?.cwd;
 		if (!cwd) throw new AcpError(-32002, `Unknown session ${params.sessionId}`);
@@ -1432,16 +1480,17 @@ export class SessionHub {
 	 * window closed). So a refused delete of a session loaded here is tried once more on a fresh attachment: gjc ACP
 	 * then hosts a session whose TUI is gone and deletes it, and refuses again while a TUI still hosts it.
 	 */
-	async deleteSession(params: { sessionId: string }): Promise<{ ok: true }> {
+	async deleteSession(params: { sessionId: string; ephemeral?: boolean }, clientId?: string): Promise<{ ok: true }> {
+		if (params.ephemeral !== undefined && typeof params.ephemeral !== "boolean") {
+			throw new AcpError(-32602, "ephemeral must be a boolean", { code: "invalid_input" });
+		}
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId, params.ephemeral === true);
+		// Ephemeral sessions never persist across bridge restarts: once forgotten by memory, cleanup is already done.
+		if (!state && params.ephemeral === true) return { ok: true };
 		if (state?.running) throw new AcpError(-32003, "Stop the running turn before deleting the session");
 		if (state?.ephemeral) {
-			for (const permission of [...this.#permissions.values()]) {
-				if (permission.sessionId !== params.sessionId) continue;
-				this.#permissions.delete(permission.requestId);
-				permission.resolve({ outcome: "cancelled" });
-				this.#broadcastSession(state, "permission.resolved", { requestId: permission.requestId, sessionId: params.sessionId });
-			}
+			this.#cancelPermissionsForSession(state);
 			if (state.loaded && !state.unrecoverable) {
 				const acp = await this.agent();
 				try {
@@ -1549,10 +1598,11 @@ export class SessionHub {
 	 * for reloads, tells every phone through a buffered update, and settles prompts already waiting in this
 	 * session the way the new mode would have (`allow` → allow once, `deny` → reject once).
 	 */
-	async setPermissionMode(params: { sessionId: string; mode: string }): Promise<{ mode: PermissionMode }> {
+	async setPermissionMode(params: { sessionId: string; mode: string }, clientId?: string): Promise<{ mode: PermissionMode }> {
 		const mode = PERMISSION_MODES.find(m => m === params.mode);
 		if (!mode) throw new AcpError(-32602, `permission mode must be one of ${PERMISSION_MODES.join(", ")}`);
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		if (mode === "prompt" && state.inTmux && !state.channel) {
@@ -1587,18 +1637,14 @@ export class SessionHub {
 			response = await acp.request("_gjc/sdk/control", { sessionId, operation: "permission_mode.set", input: { mode } });
 		} catch (error) {
 			if (state?.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
-				state.loaded = false;
-				state.unrecoverable = true;
-				throw ephemeralUnrecoverable();
+				throw this.#markEphemeralLost(state);
 			}
 			throw error;
 		}
 		if (response?.ok !== false) return;
 		const message = String(response.error?.message ?? "permission_mode.set failed");
 		if (state?.ephemeral && (response.error?.code === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
-			state.loaded = false;
-			state.unrecoverable = true;
-			throw ephemeralUnrecoverable();
+			throw this.#markEphemeralLost(state);
 		}
 		if (state && message.includes(STALE_ATTACHMENT)) {
 			state.loaded = false;
@@ -1607,8 +1653,9 @@ export class SessionHub {
 		throw new AcpError(-32020, message, { code: response.error?.code ?? "internal" });
 	}
 
-	async prompt(params: { sessionId: string; prompt: unknown[] }, interrupting = false): Promise<{ accepted: true; turnId: string }> {
+	async prompt(params: { sessionId: string; prompt: unknown[] }, interrupting = false, clientId?: string): Promise<{ accepted: true; turnId: string }> {
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		// A released turn ends before its session is loaded again; the phone may already send the next message.
 		await state?.releasing?.catch(() => {});
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
@@ -1655,6 +1702,7 @@ export class SessionHub {
 				if (state.ephemeral && (errorCode(error) === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
 					state.loaded = false;
 					state.unrecoverable = true;
+					this.#cancelPermissionsForSession(state);
 					this.#endTurn(state, {
 						sessionUpdate: TURN_END,
 						stopReason: "error",
@@ -1713,8 +1761,9 @@ export class SessionHub {
 	 * When the host cannot say, a phone prompt that went in behind another turn is still refused (`session/cancel`
 	 * could purge it), and anything else gets the plain stop.
 	 */
-	async cancel(params: { sessionId: string }): Promise<{ ok: true }> {
+	async cancel(params: { sessionId: string }, clientId?: string): Promise<{ ok: true }> {
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (state?.releasing) {
 			await state.releasing;
@@ -1861,8 +1910,9 @@ export class SessionHub {
 	 * attachments included, at the turn's next step, or runs it as a turn of its own once the TUI turn ends without
 	 * taking it. In that last case 끼어들기 stays refused for the rest of that turn (see [SessionState.turnBehindHost]).
 	 */
-	async interrupt(params: { sessionId: string }): Promise<{ accepted: true; text: string }> {
+	async interrupt(params: { sessionId: string }, clientId?: string): Promise<{ accepted: true; text: string }> {
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		const steers = await this.#queuedSteers(params.sessionId);
@@ -1938,8 +1988,9 @@ export class SessionHub {
 		return true;
 	}
 
-	async setConfig(params: { sessionId: string; configId: string; value: string | boolean }) {
+	async setConfig(params: { sessionId: string; configId: string; value: string | boolean }, clientId?: string) {
 		const state = this.#sessions.get(params.sessionId);
+		this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		// A restarted ACP process (gjc build switch, crash) knows no session until session/load and answers
 		// "Unknown session" (-32603); -32002 makes the phone reopen the session and retry.
@@ -1955,9 +2006,7 @@ export class SessionHub {
 			result = await acp.request("session/set_config_option", body);
 		} catch (error) {
 			if (state.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
-				state.loaded = false;
-				state.unrecoverable = true;
-				throw ephemeralUnrecoverable();
+				throw this.#markEphemeralLost(state);
 			}
 			throw error;
 		}
@@ -2013,7 +2062,7 @@ export class SessionHub {
 	 * 2026-10-26: idle 78ms, busy session blocked until its turn ended). The settings are process-global and
 	 * synced through config.yml, so the patch rides on an idle open session instead.
 	 */
-	async setModelRole(params: { sessionId: string; role: string; value: string | null }) {
+	async setModelRole(params: { sessionId: string; role: string; value: string | null }, clientId?: string) {
 		const target = MODEL_ROLE_TARGETS.find(t => t.id === params.role);
 		if (!target) throw new AcpError(-32602, `unknown model role ${params.role}`);
 		if (params.value !== null && (typeof params.value !== "string" || !MODEL_SELECTOR.test(params.value)))
@@ -2028,7 +2077,7 @@ export class SessionHub {
 		};
 		if (params.value === null) delete current[target.id];
 		else current[target.id] = params.value;
-		const carrier = this.#idleCarrier(params.sessionId);
+		const carrier = this.#idleCarrier(params.sessionId, clientId);
 		await this.sdk({ sessionId: carrier, kind: "control", op: "config.patch", input: { patch: { [target.settingsPath]: current } }, internal: true });
 		// gjc answers config.patch before its debounced save reaches config.yml (measured: the next read
 		// still had the old value). Wait for the write so the answer, and the merge base of the next
@@ -2044,13 +2093,14 @@ export class SessionHub {
 	}
 
 	/** The requested session if it is idle, otherwise another open idle session; fails fast when every one is busy. */
-	#idleCarrier(sessionId: string): string {
+	#idleCarrier(sessionId: string, clientId?: string): string {
 		const own = this.#sessions.get(sessionId);
+		this.#assertEphemeralAccess(clientId, own, sessionId);
 		if (own?.unrecoverable || (own?.ephemeral && !own.loaded)) throw ephemeralUnrecoverable();
 		if (!own?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		if (!isActive(own)) return sessionId;
 		for (const state of this.#sessions.values()) {
-			if (state.loaded && !isActive(state)) return state.sessionId;
+			if (state.loaded && !state.ephemeral && !isActive(state)) return state.sessionId;
 		}
 		throw new AcpError(-32020, "gjc가 작업 중이라 지금은 역할 모델을 바꿀 수 없습니다. 턴이 끝난 뒤 다시 시도하세요.", {
 			code: "session_busy",
@@ -2071,10 +2121,11 @@ export class SessionHub {
 		confirm?: boolean;
 		/** Bridge-composed call (setModelRole); never set from a phone request. */
 		internal?: boolean;
-	}) {
+	}, clientId?: string) {
 		const allowed = params.kind === "query" ? SDK_QUERIES : params.kind === "control" ? SDK_CONTROLS : undefined;
 		if (!params.internal && !allowed?.has(params.op)) throw new AcpError(-32601, `sdk ${params.kind} ${params.op} is not exposed to the phone`);
 		const state = this.#sessions.get(params.sessionId);
+		if (!params.internal) this.#assertEphemeralAccess(clientId, state, params.sessionId);
 		if (state?.unrecoverable || (state?.ephemeral && !state.loaded)) throw ephemeralUnrecoverable();
 		if (!state?.loaded) throw new AcpError(-32002, "Session is not open; call session.open first");
 		if (state.ephemeral && !params.internal && params.kind === "control") {
@@ -2151,9 +2202,7 @@ export class SessionHub {
 						});
 		} catch (error) {
 			if (state.ephemeral && errorCode(error) === "ephemeral_session_unrecoverable") {
-				state.loaded = false;
-				state.unrecoverable = true;
-				throw ephemeralUnrecoverable();
+				throw this.#markEphemeralLost(state);
 			}
 			throw error;
 		}
@@ -2161,9 +2210,7 @@ export class SessionHub {
 			const error = response.error ?? {};
 			const message = String(error.message ?? "sdk operation failed");
 			if (state.ephemeral && (error.code === "ephemeral_session_unrecoverable" || message.includes(STALE_ATTACHMENT))) {
-				state.loaded = false;
-				state.unrecoverable = true;
-				throw ephemeralUnrecoverable();
+				throw this.#markEphemeralLost(state);
 			}
 			if (message.includes(STALE_ATTACHMENT)) {
 				// gjc re-attached the session elsewhere (its session host restarted or a terminal took it over);
@@ -2186,9 +2233,10 @@ export class SessionHub {
 		return response;
 	}
 
-	respondPermission(params: { requestId: string; optionId?: string | null }): { ok: boolean } {
+	respondPermission(params: { requestId: string; optionId?: string | null }, clientId?: string): { ok: boolean } {
 		const pending = this.#permissions.get(params.requestId);
 		if (!pending) return { ok: false };
+		if (!this.#isEphemeralOwner(clientId, this.#sessions.get(pending.sessionId))) return { ok: false };
 		if (params.optionId && !pending.options.some(o => o.optionId === params.optionId)) {
 			throw new AcpError(-32602, `Unknown permission option ${params.optionId}`);
 		}
@@ -2477,6 +2525,7 @@ function sessionStatus(state: SessionState): SessionStatus {
 		...(tokensPerSecond === undefined ? {} : { tokensPerSecond }),
 		queued: state.queued,
 		...(state.ephemeral ? { ephemeral: true } : {}),
+		...(state.unrecoverable ? { unrecoverable: true } : {}),
 	};
 }
 

@@ -60,6 +60,7 @@ data class SessionStatus(
     /** gjc's waiting steers and follow-ups from whichever client queued them; `null` from a bridge that does not report them. */
     val queued: List<QueuedMessage>? = null,
     val ephemeral: Boolean = false,
+    val unrecoverable: Boolean = false,
 ) {
     companion object {
         fun from(json: JsonElement): SessionStatus? {
@@ -69,6 +70,7 @@ data class SessionStatus(
                 tokensPerSecond = json["tokensPerSecond"].double,
                 queued = json["queued"].array?.mapNotNull(QueuedMessage::from),
                 ephemeral = json["ephemeral"].bool ?: false,
+                unrecoverable = json["unrecoverable"].bool ?: false,
             )
         }
     }

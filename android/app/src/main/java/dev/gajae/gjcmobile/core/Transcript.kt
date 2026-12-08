@@ -89,6 +89,13 @@ class SessionTranscript {
     /** Marks a locally submitted turn as running until the bridge's turn-end arrives. */
     fun markRunning() { running = true }
 
+    /** Syncs running state from `session.status` while an ephemeral chat is off-screen and unsubscribed. */
+    fun applyStatus(running: Boolean) {
+        if (ephemeralUnrecoverable) return
+        this.running = running
+        if (!running) phase = "idle"
+    }
+
     /** Clears running state once an ephemeral session is confirmed unrecoverable (e.g. after bridge restart). */
     fun markEphemeralUnrecoverable() { running = false; phase = "idle"; ephemeralUnrecoverable = true }
 

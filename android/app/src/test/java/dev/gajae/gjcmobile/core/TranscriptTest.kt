@@ -154,8 +154,16 @@ class TranscriptTest {
         val midTurn = SessionTranscript()
         midTurn.markRunning()
         assertTrue(midTurn.running)
+        midTurn.applyStatus(running = false)
+        assertFalse(midTurn.running)
+        assertEquals("idle", midTurn.phase)
+        midTurn.applyStatus(running = true)
+        assertTrue(midTurn.running)
         midTurn.markEphemeralUnrecoverable()
         assertFalse(midTurn.running)
         assertTrue(midTurn.ephemeralUnrecoverable)
+        // Once unrecoverable, late status ticks must not flip running back on.
+        midTurn.applyStatus(running = true)
+        assertFalse(midTurn.running)
     }
 }

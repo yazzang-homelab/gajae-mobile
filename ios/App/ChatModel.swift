@@ -129,7 +129,7 @@ final class ChatModel: Identifiable {
 
     private func isUnrecoverableError(_ error: Error) -> Bool {
         guard ephemeral, case let BridgeError.remote(code, _, reason) = error else { return false }
-        return reason == "ephemeral_session_unrecoverable" || code == -32022 || reason == "not_found"
+        return reason == "ephemeral_session_unrecoverable" || code == -32022
     }
 
     private func markUnrecoverable() {
@@ -139,6 +139,7 @@ final class ChatModel: Identifiable {
         heldPhotoMessage = nil
         sentQueue = []
         if hostQueue != nil { hostQueue = [] }
+        closeBtw()
         connection?.dropEphemeralLocally(sessionId: sessionId)
     }
 
@@ -193,10 +194,28 @@ final class ChatModel: Identifiable {
         try await reopening(client) { try await client.sdkQuery(sessionId, op) }
     }
 
+    /// Reconciles an off-screen ephemeral chat after reconnect: refreshes running/permissions or marks it lost.
+    func reconcileBackgroundEphemeral(using client: BridgeClient) async {
+        guard ephemeral, !unrecoverable, !isVisible, heldPhotoMessage == nil else { return }
+        do {
+            let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq, ephemeral: true)
+            apply(snapshot: snapshot)
+            if !isVisible, heldPhotoMessage == nil {
+                try? await client.closeSession(sessionId)
+            }
+        } catch {
+            if isUnrecoverableError(error) {
+                markUnrecoverable()
+                errorMessage = nil
+            }
+        }
+    }
+
     func apply(snapshot: OpenSnapshot) {
         transcript.apply(snapshot: snapshot)
         permissions = snapshot.permissions
         if ephemeral, transcript.ephemeralUnrecoverable, !unrecoverable { markUnrecoverable() }
+        if ephemeral, !unrecoverable { connection?.syncEphemeralPermissions(sessionId: sessionId, active: snapshot.permissions) }
         // Its turn end may have come while this chat was away (reconnect, back from the background).
         settlePrompt(after: snapshot.updates, turnOver: !snapshot.running)
         sendHeldPhotoMessageIfIdle()
@@ -241,6 +260,13 @@ final class ChatModel: Identifiable {
     }
 
     func apply(status: SessionStatus) {
+        if ephemeral, status.isUnrecoverable {
+            markUnrecoverable()
+            return
+        }
+        if ephemeral, !isVisible {
+            transcript.applyStatus(running: status.running)
+        }
         guard let queue = status.queued else { return }
         hostQueue = queue
         hostQueueAt = Date().timeIntervalSince1970
@@ -609,6 +635,7 @@ final class ChatModel: Identifiable {
     // MARK: /btw side chat
 
     func openBtw(question: String = "") {
+        guard !unrecoverable else { return }
         if btw == nil {
             btw = BtwConversation()
             btwEpoch += 1

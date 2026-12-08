@@ -132,6 +132,7 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
     var ephemeral by remember(connection.host.hostId) { mutableStateOf(false) }
     val scope = rememberCoroutineScope()
     val ephemeralSupported = connection.info?.ephemeralSessions == true
+    val ephemeralKnownUnsupported = connection.status == HostConnection.Status.Connected && connection.info != null && !ephemeralSupported
     LaunchedEffect(ephemeralSupported) { if (!ephemeralSupported) ephemeral = false }
     val effectiveCwd = connection.host.newChatCwd(explicit = connection.draftCwd, bridgeDefault = connection.info?.defaultCwd)
     val canSend = (draft.isNotBlank() || attachments.isNotEmpty()) && !starting && connection.status == HostConnection.Status.Connected
@@ -183,7 +184,7 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
                             if (ephemeralSupported) {
                                 ephemeral = !ephemeral
                                 error = null
-                            } else if (connection.status == HostConnection.Status.Connected) {
+                            } else if (ephemeralKnownUnsupported) {
                                 error = remoteErrorMessage("ephemeral_unsupported", "")
                             }
                         }
@@ -195,7 +196,7 @@ private fun NewChatScreen(connection: HostConnection, onShowSessions: () -> Unit
                     Text(
                         if (ephemeral) {
                             tr("임시 채팅 · 기록 저장 안 함", "Temporary chat · not saved", "临时聊天 · 不保存记录")
-                        } else if (connection.status == HostConnection.Status.Connected && !ephemeralSupported) {
+                        } else if (ephemeralKnownUnsupported) {
                             tr("임시 채팅 (호스트 미지원)", "Temporary chat (unsupported)", "临时聊天（主机不支持）")
                         } else {
                             tr("임시 채팅", "Temporary chat", "临时聊天")

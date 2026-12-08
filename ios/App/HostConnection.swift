@@ -172,6 +172,10 @@ final class HostConnection {
             await refreshSessions()
             // A chat holding a photo message stays subscribed after it is left (see ChatModel.leave).
             for chat in chats.values where chat.isVisible || chat.heldPhotoMessage != nil { await chat.open(using: client) }
+            // Reconcile off-screen ephemeral chats so finished turns, pending asks, or bridge restarts reflect immediately.
+            for chat in ephemeralChats where !chat.isVisible && chat.heldPhotoMessage == nil && !chat.unrecoverable {
+                await chat.reconcileBackgroundEphemeral(using: client)
+            }
         }
     }
 
@@ -313,10 +317,16 @@ final class HostConnection {
         let chat = chats[sessionId]
         let isEphemeral = chat?.ephemeral == true
         if isEphemeral, chat?.unrecoverable == true {
-            if let client = connectedClient { try? await client.deleteSession(sessionId) }
+            if let client = connectedClient { try? await client.deleteSession(sessionId, ephemeral: true) }
         } else {
             guard let client = connectedClient else { throw BridgeError.disconnected }
-            try await client.deleteSession(sessionId)
+            do {
+                try await client.deleteSession(sessionId, ephemeral: isEphemeral)
+            } catch let BridgeError.remote(code, _, reason)
+                where isEphemeral && (code == -32022 || code == -32002 || reason == "ephemeral_session_unrecoverable" || reason == "not_found")
+            {
+                // Ephemeral session already vanished (e.g. after bridge restart); clear local state cleanly.
+            }
         }
         chats[sessionId] = nil
         ephemeralChats.removeAll { $0.sessionId == sessionId }
@@ -326,6 +336,13 @@ final class HostConnection {
             sessions.removeAll { $0.sessionId == sessionId }
             cache.save(sessions, hostId: host.hostId)
         }
+    }
+
+    /// Keeps in-app sidebar/badge permissions for an owned ephemeral chat in sync without notifications or widgets.
+    func syncEphemeralPermissions(sessionId: String, active: [PermissionRequest]) {
+        guard chats[sessionId]?.ephemeral == true else { return }
+        permissions.removeAll { $0.sessionId == sessionId }
+        permissions.append(contentsOf: active)
     }
 
     /// Drops an unrecoverable ephemeral chat from the active in-memory sidebar without disturbing an open read-only view.
@@ -375,6 +392,7 @@ final class HostConnection {
         }
         let snapshot = try await client.newSession(cwd: cwd?.isEmpty == false ? cwd : nil, ephemeral: ephemeral)
         if ephemeral, !snapshot.isEphemeral {
+            try? await client.deleteSession(snapshot.sessionId)
             throw BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported")
         }
         let chat = ChatModel(sessionId: snapshot.sessionId, cwd: snapshot.cwd, title: nil, connection: self, ephemeral: ephemeral)

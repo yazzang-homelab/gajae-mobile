@@ -2111,6 +2111,124 @@ describe("ephemeral sessions (#24)", () => {
 			data: { code: "ephemeral_session_unrecoverable" },
 		});
 		expect((await again.request("session.list", {})).sessions).toEqual([]);
+		// Deleting a forgotten ephemeral session after bridge restart succeeds cleanly with ephemeral: true.
+		expect(await again.request("session.delete", { sessionId: sid, ephemeral: true })).toEqual({ ok: true });
+		await expect(again.request("session.delete", { sessionId: sid, ephemeral: "yes" })).rejects.toMatchObject({
+			code: -32602,
+			data: { code: "invalid_input" },
+		});
 		again.close();
+	});
+
+	test("ephemeral sessions enforce ownerDevice isolation across all session, upload and permission RPCs", async () => {
+		const bridge = await useBridge();
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+		const { client: other } = await bridge.pairedClient("other-phone");
+
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+
+		// Trigger a pending permission on owner's ephemeral session.
+		const permStart = owner.events.length;
+		await owner.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "run tool" }] });
+		const perm = await owner.waitFor(e => e.ev === "permission.request" && e.p.sessionId === sid && owner.events.indexOf(e) >= permStart);
+
+		// Another paired device cannot open, inspect, prompt, cancel, config, upload, delete, or answer permissions on it.
+		await expect(other.request("session.open", { sessionId: sid, afterSeq: 0 })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.open", { sessionId: sid, afterSeq: 0, ephemeral: true })).rejects.toMatchObject({
+			code: -32022,
+			data: { code: "ephemeral_session_unrecoverable" },
+		});
+		await expect(other.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "hijack" }] })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.cancel", { sessionId: sid })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.setConfig", { sessionId: sid, configId: "model", value: "fake/model-b" })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.setPermissionMode", { sessionId: sid, mode: "allow" })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("sdk.query", { sessionId: sid, op: "context.get" })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("sdk.control", { sessionId: sid, op: "service_tier.set", input: { tier: "none" } })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.fork", { sessionId: sid })).rejects.toMatchObject({ code: -32002 });
+		await expect(other.request("session.delete", { sessionId: sid })).rejects.toMatchObject({ code: -32002 });
+		await expect(
+			other.request("upload.begin", {
+				sessionId: sid,
+				name: "secret.txt",
+				size: 4,
+				sha256: crypto.createHash("sha256").update("test").digest("hex"),
+			}),
+		).rejects.toMatchObject({ code: -32002 });
+		expect(await other.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" })).toEqual({ ok: false });
+
+		// Owner still controls the permission and turn cleanly, and ephemeral uploads are removed on delete.
+		expect(await owner.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" })).toEqual({ ok: true });
+		await owner.waitFor(turnEnd(sid));
+
+		const data = Buffer.from("ephemeral-attachment");
+		const sha256 = crypto.createHash("sha256").update(data).digest("hex");
+		const began = await owner.request("upload.begin", { sessionId: sid, name: "note.txt", size: data.length, sha256 });
+		await owner.request("upload.chunk", { uploadId: began.uploadId, offset: 0, data: data.toString("base64") });
+		const committed = await owner.request("upload.commit", { uploadId: began.uploadId });
+		expect(fs.existsSync(committed.path)).toBe(true);
+		expect(await owner.request("session.delete", { sessionId: sid, ephemeral: true })).toEqual({ ok: true });
+		expect(fs.existsSync(committed.path)).toBe(false);
+		expect(fs.existsSync(path.join(bridge.state.uploadsDir, sid))).toBe(false);
+		owner.close();
+		other.close();
+	});
+
+	test("background ephemeral sessions receive unrecoverable session.status on ACP exit without duplicate notices", async () => {
+		const bridge = await useBridge();
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+		const { client: bystander } = await bridge.pairedClient("other-phone");
+
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const sid = eph.sessionId;
+		// Owner navigates away from the ephemeral chat (unsubscribed from session.update, idle).
+		await owner.request("session.close", { sessionId: sid });
+		const before = owner.events.length;
+		process.kill(bridge.pid, "SIGHUP");
+
+		const lost = await owner.waitFor(
+			e => e.ev === "session.status" && e.p.sessionId === sid && e.p.unrecoverable === true && owner.events.indexOf(e) >= before,
+		);
+		expect(lost.p.ephemeral).toBe(true);
+		expect(lost.p.running).toBe(false);
+		expect(bystander.events.some(e => e.p?.sessionId === sid)).toBe(false);
+
+		// A subsequent ACP recycle must not re-emit another unrecoverable status for the already-lost session.
+		await owner.request("host.info", {});
+		const afterFirstLoss = owner.events.filter(e => e.ev === "session.status" && e.p.sessionId === sid && e.p.unrecoverable === true).length;
+		process.kill(bridge.pid, "SIGHUP");
+		await Bun.sleep(100);
+		const afterSecondRecycle = owner.events.filter(e => e.ev === "session.status" && e.p.sessionId === sid && e.p.unrecoverable === true).length;
+		expect(afterSecondRecycle).toBe(afterFirstLoss);
+
+		owner.close();
+		bystander.close();
+	});
+
+	test("model.setRole on a busy persistent session does not borrow an idle ephemeral session as carrier", async () => {
+		const bridge = await useBridge();
+		const { client: owner } = await bridge.pairedClient("owner-phone");
+		const { client: other } = await bridge.pairedClient("other-phone");
+
+		// Owner holds an idle ephemeral session; another device has a busy persistent session.
+		const eph = await owner.request("session.new", { ephemeral: true });
+		const busy = await other.request("session.new", {});
+		const permStart = other.events.length;
+		await other.request("session.prompt", { sessionId: busy.sessionId, prompt: [{ type: "text", text: "run tool" }] });
+		const perm = await other.waitFor(e => e.ev === "permission.request" && e.p.sessionId === busy.sessionId && other.events.indexOf(e) >= permStart);
+
+		// Since the only idle session is ephemeral, #idleCarrier must refuse as session_busy rather than borrowing it.
+		await expect(
+			other.request("model.setRole", { sessionId: busy.sessionId, role: "default", value: "fake/model-b" }),
+		).rejects.toMatchObject({ code: -32020, data: { code: "session_busy" } });
+		// Other device also cannot target owner's ephemeral session directly for model.setRole.
+		await expect(
+			other.request("model.setRole", { sessionId: eph.sessionId, role: "default", value: "fake/model-b" }),
+		).rejects.toMatchObject({ code: -32002 });
+
+		await other.request("permission.respond", { requestId: perm.p.requestId, optionId: "allow_once" });
+		await other.waitFor(turnEnd(busy.sessionId));
+		owner.close();
+		other.close();
 	});
 });

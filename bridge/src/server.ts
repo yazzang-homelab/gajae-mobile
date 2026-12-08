@@ -143,34 +143,39 @@ export function startBridgeServer(options: BridgeServerOptions): Server<Conn> {
 				return hub.openSession(clientId, { sessionId: p.sessionId, cwd: p.cwd, afterSeq: p.afterSeq, ephemeral: p?.ephemeral });
 			case "session.fork":
 				return hub.forkSession(clientId, { sessionId: p.sessionId, cwd: p.cwd });
-			case "session.delete":
-				return hub.deleteSession({ sessionId: p.sessionId });
+			case "session.delete": {
+				const ephemeral = p?.ephemeral === true || hub.isEphemeral(p.sessionId);
+				const result = await hub.deleteSession({ sessionId: p.sessionId, ephemeral: p?.ephemeral }, clientId);
+				if (ephemeral) uploads.removeSession(p.sessionId);
+				return result;
+			}
 			case "session.close":
 				hub.closeSession(clientId, p.sessionId);
 				return { ok: true };
 			case "session.prompt":
-				return hub.prompt({ sessionId: p.sessionId, prompt: p.prompt });
+				return hub.prompt({ sessionId: p.sessionId, prompt: p.prompt }, false, clientId);
 			case "session.interrupt":
-				return hub.interrupt({ sessionId: p.sessionId });
+				return hub.interrupt({ sessionId: p.sessionId }, clientId);
 			case "session.cancel":
-				return hub.cancel({ sessionId: p.sessionId });
+				return hub.cancel({ sessionId: p.sessionId }, clientId);
 			case "session.setConfig":
-				return hub.setConfig({ sessionId: p.sessionId, configId: p.configId, value: p.value });
+				return hub.setConfig({ sessionId: p.sessionId, configId: p.configId, value: p.value }, clientId);
 			case "session.setPermissionMode":
-				return hub.setPermissionMode({ sessionId: p.sessionId, mode: p.mode });
+				return hub.setPermissionMode({ sessionId: p.sessionId, mode: p.mode }, clientId);
 			case "model.roles":
 				return hub.modelRoles();
 			case "model.setRole":
-				return hub.setModelRole({ sessionId: p.sessionId, role: p.role, value: p.value ?? null });
+				return hub.setModelRole({ sessionId: p.sessionId, role: p.role, value: p.value ?? null }, clientId);
 			case "sdk.query":
-				return hub.sdk({ sessionId: p.sessionId, kind: "query", op: p.op, input: p.input });
+				return hub.sdk({ sessionId: p.sessionId, kind: "query", op: p.op, input: p.input }, clientId);
 			case "sdk.control":
-				return hub.sdk({ sessionId: p.sessionId, kind: "control", op: p.op, input: p.input, confirm: p.confirm === true });
+				return hub.sdk({ sessionId: p.sessionId, kind: "control", op: p.op, input: p.input, confirm: p.confirm === true }, clientId);
 			case "permission.respond":
-				return hub.respondPermission({ requestId: p.requestId, optionId: p.optionId });
+				return hub.respondPermission({ requestId: p.requestId, optionId: p.optionId }, clientId);
 			case "permission.list":
 				return { requests: hub.pendingPermissions() };
 			case "upload.begin":
+				if (typeof p?.sessionId === "string") hub.assertSessionAccess(clientId, p.sessionId);
 				return uploads.begin(clientId, p);
 			case "upload.chunk":
 				return uploads.chunk(clientId, p);

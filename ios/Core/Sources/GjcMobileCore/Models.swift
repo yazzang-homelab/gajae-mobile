@@ -61,10 +61,12 @@ public struct SessionStatus: Decodable, Equatable, Sendable {
     /// gjc's waiting steers and follow-ups from whichever client queued them; `nil` from a bridge that does not report them.
     public let queued: [QueuedMessage]?
     public let ephemeral: Bool?
+    public let unrecoverable: Bool?
 
     public var isEphemeral: Bool { ephemeral == true }
+    public var isUnrecoverable: Bool { unrecoverable == true }
 
-    private enum CodingKeys: String, CodingKey { case sessionId, running, tokensPerSecond, queued, ephemeral }
+    private enum CodingKeys: String, CodingKey { case sessionId, running, tokensPerSecond, queued, ephemeral, unrecoverable }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -73,6 +75,7 @@ public struct SessionStatus: Decodable, Equatable, Sendable {
         tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
         queued = try c.decodeIfPresent([ReportedQueuedMessage].self, forKey: .queued)?.compactMap(\.message)
         ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral)
+        unrecoverable = try c.decodeIfPresent(Bool.self, forKey: .unrecoverable)
     }
 }
 

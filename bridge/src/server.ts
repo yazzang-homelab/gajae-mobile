@@ -144,9 +144,10 @@ export function startBridgeServer(options: BridgeServerOptions): Server<Conn> {
 			case "session.fork":
 				return hub.forkSession(clientId, { sessionId: p.sessionId, cwd: p.cwd });
 			case "session.delete": {
-				const ephemeral = p?.ephemeral === true || hub.isEphemeral(p.sessionId);
+				const removeUploads =
+					typeof p?.sessionId === "string" && hub.shouldRemoveUploadsOnDelete(p.sessionId, p?.ephemeral === true);
 				const result = await hub.deleteSession({ sessionId: p.sessionId, ephemeral: p?.ephemeral }, clientId);
-				if (ephemeral) uploads.removeSession(p.sessionId);
+				if (removeUploads) uploads.removeSession(p.sessionId);
 				return result;
 			}
 			case "session.close":

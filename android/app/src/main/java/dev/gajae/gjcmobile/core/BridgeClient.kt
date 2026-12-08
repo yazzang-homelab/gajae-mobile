@@ -493,7 +493,12 @@ class BridgeClient private constructor(private val transport: FrameTransport) {
 
     suspend fun closeSession(sessionId: String) { request("session.close", buildJsonObject { put("sessionId", sessionId) }) }
 
-    suspend fun deleteSession(sessionId: String) { request("session.delete", buildJsonObject { put("sessionId", sessionId) }) }
+    suspend fun deleteSession(sessionId: String, ephemeral: Boolean = false) {
+        request("session.delete", buildJsonObject {
+            put("sessionId", sessionId)
+            if (ephemeral) put("ephemeral", true)
+        })
+    }
 
     /** Returns the bridge's id for the turn the prompt starts (`null` from bridges older than `turnId`). */
     suspend fun prompt(sessionId: String, blocks: List<JsonElement>): String? =

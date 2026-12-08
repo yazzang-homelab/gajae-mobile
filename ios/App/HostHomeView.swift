@@ -85,6 +85,7 @@ struct NewChatView: View {
     @FocusState private var focused: Bool
 
     private var ephemeralSupported: Bool { connection.info?.supportsEphemeralSessions == true }
+    private var ephemeralKnownUnsupported: Bool { connection.status == .connected && connection.info != nil && !ephemeralSupported }
 
     private var savedDefaultLine: String {
         if let saved = connection.host.preferredCwd { return "저장된 기본값: \(saved)" }
@@ -117,7 +118,7 @@ struct NewChatView: View {
                             if ephemeralSupported {
                                 ephemeral.toggle()
                                 error = nil
-                            } else if connection.status == .connected {
+                            } else if ephemeralKnownUnsupported {
                                 error = BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported").errorDescription
                             }
                         } label: {
@@ -126,7 +127,7 @@ struct NewChatView: View {
                                     .font(.caption)
                                 Text(ephemeral
                                     ? "임시 채팅 · 기록 저장 안 함"
-                                    : (connection.status == .connected && !ephemeralSupported ? "임시 채팅 (호스트 미지원)" : "임시 채팅"))
+                                    : (ephemeralKnownUnsupported ? "임시 채팅 (호스트 미지원)" : "임시 채팅"))
                                     .font(.caption)
                             }
                             .foregroundStyle(ephemeral ? Palette.strawGold : Palette.muted)

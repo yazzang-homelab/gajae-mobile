@@ -138,11 +138,12 @@ class ChatModel(
         heldPhotoMessage = null
         sentQueue = emptyList()
         hostQueue = hostQueue?.let { emptyList() }
+        closeBtw()
         connection.dropEphemeralLocally(sessionId)
     }
 
     private fun isUnrecoverableError(e: BridgeException.Remote): Boolean =
-        ephemeral && (e.reason == "ephemeral_session_unrecoverable" || e.code == -32022 || e.reason == "not_found")
+        ephemeral && (e.reason == "ephemeral_session_unrecoverable" || e.code == -32022)
 
     // Session lifecycle
 
@@ -192,12 +193,32 @@ class ChatModel(
         }
     }
 
+    /** Reconciles an off-screen ephemeral chat after reconnect: refreshes running/permissions or marks it lost. */
+    suspend fun reconcileBackgroundEphemeral(using: BridgeClient) {
+        if (!ephemeral || unrecoverable || isVisible || heldPhotoMessage != null) return
+        try {
+            val snapshot = using.openSession(sessionId, cwd, transcript.lastSeq, ephemeral = true)
+            apply(snapshot)
+            if (!isVisible && heldPhotoMessage == null) {
+                runCatching { using.closeSession(sessionId) }
+            }
+        } catch (e: BridgeException.Remote) {
+            if (isUnrecoverableError(e)) {
+                markUnrecoverable()
+                errorMessage = null
+            }
+        } catch (_: Exception) {
+            // Transient transport drop: wait for the next reconnect or explicit open.
+        }
+    }
+
     fun apply(snapshot: OpenSnapshot) {
         transcript.apply(snapshot)
         permissions = snapshot.permissions
         // Its turn end may have come while this chat was away (reconnect, back from the background).
         settlePrompt(snapshot.updates, turnOver = !snapshot.running)
         publish()
+        if (ephemeral && !unrecoverable) connection.syncEphemeralPermissions(sessionId, snapshot.permissions)
         sendHeldPhotoMessageIfIdle()
     }
 
@@ -233,6 +254,15 @@ class ChatModel(
     }
 
     fun apply(status: SessionStatus) {
+        if (ephemeral && status.unrecoverable) {
+            markUnrecoverable()
+            return
+        }
+        if (ephemeral && !isVisible) {
+            transcript.applyStatus(running = status.running)
+            running = transcript.running
+            phase = transcript.phase
+        }
         val queue = status.queued ?: return
         hostQueue = queue
         hostQueueAtMs = System.currentTimeMillis()
@@ -581,7 +611,7 @@ class ChatModel(
     // /btw side chat
 
     fun openBtw() {
-        if (btw != null) return
+        if (unrecoverable || btw != null) return
         btw = BtwConversation()
         btwEpoch++
     }

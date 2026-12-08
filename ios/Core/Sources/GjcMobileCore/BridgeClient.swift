@@ -281,8 +281,10 @@ public extension BridgeClient {
         try await request("session.fork", ["sessionId": .string(sessionId)], as: OpenSnapshot.self)
     }
 
-    func deleteSession(_ sessionId: String) async throws {
-        _ = try await request("session.delete", ["sessionId": .string(sessionId)])
+    func deleteSession(_ sessionId: String, ephemeral: Bool = false) async throws {
+        var params: [String: JSONValue] = ["sessionId": .string(sessionId)]
+        if ephemeral { params["ephemeral"] = .bool(true) }
+        _ = try await request("session.delete", .object(params))
     }
 
     /// `_gjc/sdk/query` page items (bridge allowlist: hub.ts `SDK_QUERIES`).

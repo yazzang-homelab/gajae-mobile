@@ -100,6 +100,13 @@ public struct SessionTranscript: Equatable, Sendable {
         running = true
     }
 
+    /// Syncs running state from `session.status` while an ephemeral chat is off-screen and unsubscribed.
+    public mutating func applyStatus(running: Bool) {
+        guard !ephemeralUnrecoverable else { return }
+        self.running = running
+        if !running { phase = "idle" }
+    }
+
     /// Clears running state once an ephemeral session is confirmed unrecoverable (e.g. after bridge restart).
     public mutating func markEphemeralUnrecoverable() {
         running = false

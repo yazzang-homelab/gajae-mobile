@@ -106,6 +106,10 @@ class BridgeClientTest {
                         parseJson("""{"id":${req["id"].int},"r":{"sessionId":"${req["p"]["sessionId"].str}","cwd":"/w","configOptions":[],"running":false,"seq":1,"reset":false,"updates":[],"permissions":[],"ephemeral":$eph}}""")
                     }
                 }
+                "session.delete" -> {
+                    val eph = req["p"]["ephemeral"].bool == true
+                    parseJson("""{"id":${req["id"].int},"r":{"ok":true,"ephemeral":$eph}}""")
+                }
                 "permission.list" -> parseJson(
                     """{"id":${req["id"].int},"r":{"requests":[{"requestId":"r1","sessionId":"s2","toolCall":{"title":"ask"},"options":[]}]}}""",
                 )
@@ -484,6 +488,12 @@ class BridgeClientTest {
 
             val reopened = client.openSession("eph-1", "/w", 0, ephemeral = true)
             assertTrue(reopened.ephemeral)
+
+            client.deleteSession("eph-1", ephemeral = true)
+            val lostStatus = SessionStatus.from(parseJson("""{"sessionId":"eph-1","running":false,"ephemeral":true,"unrecoverable":true}"""))!!
+            assertTrue(lostStatus.ephemeral)
+            assertTrue(lostStatus.unrecoverable)
+            assertFalse(lostStatus.running)
 
             val err = try {
                 client.openSession("dead-eph", "/w", 0, ephemeral = true)

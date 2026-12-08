@@ -207,7 +207,9 @@ final class BridgeLiveTests: XCTestCase {
             XCTAssertEqual(reason, "ephemeral_operation_unsupported")
         }
 
-        try await client.deleteSession(opened.sessionId)
+        try await client.deleteSession(opened.sessionId, ephemeral: true)
+        // Repeating delete with ephemeral: true after disappearance (e.g. bridge restart) succeeds cleanly.
+        try await client.deleteSession(opened.sessionId, ephemeral: true)
         do {
             _ = try await client.openSession(opened.sessionId, cwd: opened.cwd, afterSeq: 0, ephemeral: true)
             XCTFail("expected ephemeral_session_unrecoverable")

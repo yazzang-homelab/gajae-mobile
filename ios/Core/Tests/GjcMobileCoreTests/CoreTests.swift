@@ -345,6 +345,13 @@ final class ModelTests: XCTestCase {
         let event = BridgeEvent(name: "session.status", payload: ["sessionId": "eph-1", "running": true, "ephemeral": true])
         guard case let .sessionStatus(status)? = event else { return XCTFail("expected sessionStatus") }
         XCTAssertTrue(status.isEphemeral)
+        XCTAssertFalse(status.isUnrecoverable)
+
+        let lostEvent = BridgeEvent(name: "session.status", payload: ["sessionId": "eph-1", "running": false, "ephemeral": true, "unrecoverable": true])
+        guard case let .sessionStatus(lostStatus)? = lostEvent else { return XCTFail("expected lost sessionStatus") }
+        XCTAssertTrue(lostStatus.isEphemeral)
+        XCTAssertTrue(lostStatus.isUnrecoverable)
+        XCTAssertFalse(lostStatus.running)
 
         XCTAssertTrue((BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported").errorDescription ?? "").contains("임시 세션"))
         XCTAssertTrue((BridgeError.remote(code: -32022, message: "", reason: "ephemeral_session_unrecoverable").errorDescription ?? "").contains("복구할 수 없습니다"))
@@ -376,8 +383,15 @@ final class ModelTests: XCTestCase {
         var midTurn = SessionTranscript()
         midTurn.markRunning()
         XCTAssertTrue(midTurn.running)
+        midTurn.applyStatus(running: false)
+        XCTAssertFalse(midTurn.running)
+        XCTAssertEqual(midTurn.phase, "idle")
+        midTurn.applyStatus(running: true)
+        XCTAssertTrue(midTurn.running)
         midTurn.markEphemeralUnrecoverable()
         XCTAssertFalse(midTurn.running)
         XCTAssertTrue(midTurn.ephemeralUnrecoverable)
+        midTurn.applyStatus(running: true)
+        XCTAssertFalse(midTurn.running)
     }
 }

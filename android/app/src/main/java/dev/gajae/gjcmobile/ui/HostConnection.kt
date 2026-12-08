@@ -167,6 +167,10 @@ class HostConnection(
             refreshSessions()
             // A chat holding a photo message stays subscribed after it is left (see ChatModel.leave).
             chats.values.filter { it.isVisible || it.heldPhotoMessage != null }.forEach { it.open(client) }
+            // Reconcile off-screen ephemeral chats so finished turns, pending asks, or bridge restarts reflect immediately.
+            ephemeralChats.toList()
+                .filter { !it.isVisible && it.heldPhotoMessage == null && !it.unrecoverable }
+                .forEach { it.reconcileBackgroundEphemeral(client) }
         }
     }
 
@@ -299,17 +303,33 @@ class HostConnection(
     /** Deletes the session on the host (or tears down an in-memory ephemeral session). The bridge refuses while a turn is running. */
     suspend fun delete(sessionId: String) {
         val chat = chats[sessionId]
+        val isEphemeral = chat?.ephemeral == true
         val client = connectedClient
-        if (chat?.ephemeral == true && chat.unrecoverable) {
-            if (client != null) runCatching { client.deleteSession(sessionId) }
+        if (isEphemeral && chat?.unrecoverable == true) {
+            if (client != null) runCatching { client.deleteSession(sessionId, ephemeral = true) }
         } else {
-            (client ?: throw BridgeException.Disconnected()).deleteSession(sessionId)
+            val activeClient = client ?: throw BridgeException.Disconnected()
+            try {
+                activeClient.deleteSession(sessionId, ephemeral = isEphemeral)
+            } catch (e: BridgeException.Remote) {
+                val alreadyGone = isEphemeral && (
+                    e.code == -32022 || e.code == -32002 ||
+                        e.reason == "ephemeral_session_unrecoverable" || e.reason == "not_found"
+                    )
+                if (!alreadyGone) throw e
+            }
         }
         chats.remove(sessionId)
         ephemeralChats = ephemeralChats.filter { it.sessionId != sessionId }
         permissions = permissions.filter { it.sessionId != sessionId }
         if (activeChat?.sessionId == sessionId) activeChat = null
         sessions = sessions.filter { it.sessionId != sessionId }
+    }
+
+    /** Keeps in-app sidebar/badge permissions for an owned ephemeral chat in sync without notifications or widgets. */
+    fun syncEphemeralPermissions(sessionId: String, active: List<PermissionRequest>) {
+        if (chats[sessionId]?.ephemeral != true) return
+        permissions = permissions.filter { it.sessionId != sessionId } + active
     }
 
     /** Drops an unrecoverable ephemeral session from the active in-memory sidebar without disturbing an open read-only view. */
@@ -333,6 +353,7 @@ class HostConnection(
         }
         val snapshot = client.newSession(cwd?.takeIf { it.isNotEmpty() }, ephemeral = ephemeral)
         if (ephemeral && !snapshot.ephemeral) {
+            runCatching { client.deleteSession(snapshot.sessionId) }
             throw BridgeException.Remote(-32020, "ephemeral_unsupported", "ephemeral_unsupported")
         }
         val chat = ChatModel(snapshot.sessionId, snapshot.cwd, null, this, scope, ephemeral = ephemeral)

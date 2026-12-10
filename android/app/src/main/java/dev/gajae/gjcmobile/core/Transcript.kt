@@ -63,6 +63,8 @@ class SessionTranscript {
     var availableCommands: List<String> = emptyList(); private set
     /** `null` until the bridge reports one (older bridges cannot switch it). */
     var permissionMode: PermissionMode? = null; private set
+    /** True once an ephemeral session received an unrecoverable turn end or ACP exit. */
+    var ephemeralUnrecoverable = false; private set
 
     private val toolIndex = mutableMapOf<String, Int>()
     private var counter = 0
@@ -70,7 +72,7 @@ class SessionTranscript {
     private fun clear() {
         rows.clear(); toolIndex.clear(); counter = 0
         lastSeq = 0; running = false; title = null; phase = null
-        configOptions = emptyList(); availableCommands = emptyList(); permissionMode = null
+        configOptions = emptyList(); availableCommands = emptyList(); permissionMode = null; ephemeralUnrecoverable = false
     }
 
     /** Applies an open snapshot (resets when the bridge says the client's view is stale). */
@@ -86,6 +88,16 @@ class SessionTranscript {
 
     /** Marks a locally submitted turn as running until the bridge's turn-end arrives. */
     fun markRunning() { running = true }
+
+    /** Syncs running state from `session.status` while an ephemeral chat is off-screen and unsubscribed. */
+    fun applyStatus(running: Boolean) {
+        if (ephemeralUnrecoverable) return
+        this.running = running
+        if (!running) phase = "idle"
+    }
+
+    /** Clears running state once an ephemeral session is confirmed unrecoverable (e.g. after bridge restart). */
+    fun markEphemeralUnrecoverable() { running = false; phase = "idle"; ephemeralUnrecoverable = true }
 
     /** A phone-side status row. Not part of the gjc history; a reset drops it. */
     fun appendNotice(text: String) = push(TranscriptItem.Kind.Notice(text))
@@ -120,6 +132,7 @@ class SessionTranscript {
                 running = false
                 phase = "idle"
                 val reason = u["stopReason"].str ?: "end_turn"
+                if (u["code"].str == "ephemeral_session_unrecoverable") ephemeralUnrecoverable = true
                 if (reason != "end_turn") push(TranscriptItem.Kind.TurnEnded(reason, u["error"].str))
                 for (index in toolIndex.values) {
                     val call = (rows[index].kind as? TranscriptItem.Kind.Tool)?.call ?: continue
@@ -132,7 +145,12 @@ class SessionTranscript {
             "x_gjcm_permission_mode" -> PermissionMode.of(u["mode"].str)?.let { permissionMode = it }
             "x_gjcm_agent_exit" -> {
                 running = false
-                push(TranscriptItem.Kind.Notice(tr("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다.", "The gjc process on the host exited. It restarts with the next request.", "主机上的 gjc 进程已退出，将在下一次请求时重新启动。")))
+                if (u["ephemeralUnrecoverable"].bool == true) {
+                    ephemeralUnrecoverable = true
+                    push(TranscriptItem.Kind.Notice(tr("호스트의 gjc 프로세스가 종료되어 이 임시 세션은 복구할 수 없습니다.", "The gjc process on the host exited; this temporary session cannot be recovered.", "主机上的 gjc 进程已退出，此临时会话无法恢复。")))
+                } else {
+                    push(TranscriptItem.Kind.Notice(tr("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다.", "The gjc process on the host exited. It restarts with the next request.", "主机上的 gjc 进程已退出，将在下一次请求时重新启动。")))
+                }
             }
         }
     }

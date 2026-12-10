@@ -13,6 +13,10 @@ public struct HostInfo: Codable, Equatable, Sendable {
     public let agentInfo: AgentInfo?
     public let defaultCwd: String
     public let bridgeVersion: String
+    /// Whether the host's gjc ACP process advertised `_meta.gjc.ephemeralSessions === true` (#24).
+    public let ephemeralSessions: Bool?
+
+    public var supportsEphemeralSessions: Bool { ephemeralSessions == true }
 }
 
 public struct SessionSummary: Codable, Equatable, Identifiable, Sendable {
@@ -24,20 +28,24 @@ public struct SessionSummary: Codable, Equatable, Identifiable, Sendable {
     public let running: Bool?
     /// Bridge estimate of output tokens/s: live while running, the last turn's average when idle.
     public let tokensPerSecond: Double?
+    public let ephemeral: Bool?
 
-    public init(sessionId: String, cwd: String, title: String?, updatedAt: String?, running: Bool?, tokensPerSecond: Double? = nil) {
+    public var isEphemeral: Bool { ephemeral == true }
+
+    public init(sessionId: String, cwd: String, title: String?, updatedAt: String?, running: Bool?, tokensPerSecond: Double? = nil, ephemeral: Bool? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.title = title
         self.updatedAt = updatedAt
         self.running = running
         self.tokensPerSecond = tokensPerSecond
+        self.ephemeral = ephemeral
     }
 
     /// The same row with a `session.status` event applied.
     public func with(status: SessionStatus) -> SessionSummary {
         SessionSummary(sessionId: sessionId, cwd: cwd, title: title, updatedAt: updatedAt, running: status.running,
-                       tokensPerSecond: status.tokensPerSecond)
+                       tokensPerSecond: status.tokensPerSecond, ephemeral: ephemeral)
     }
 
     public var updatedDate: Date? {
@@ -52,8 +60,13 @@ public struct SessionStatus: Decodable, Equatable, Sendable {
     public let tokensPerSecond: Double?
     /// gjc's waiting steers and follow-ups from whichever client queued them; `nil` from a bridge that does not report them.
     public let queued: [QueuedMessage]?
+    public let ephemeral: Bool?
+    public let unrecoverable: Bool?
 
-    private enum CodingKeys: String, CodingKey { case sessionId, running, tokensPerSecond, queued }
+    public var isEphemeral: Bool { ephemeral == true }
+    public var isUnrecoverable: Bool { unrecoverable == true }
+
+    private enum CodingKeys: String, CodingKey { case sessionId, running, tokensPerSecond, queued, ephemeral, unrecoverable }
 
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -61,6 +74,8 @@ public struct SessionStatus: Decodable, Equatable, Sendable {
         running = try c.decode(Bool.self, forKey: .running)
         tokensPerSecond = try c.decodeIfPresent(Double.self, forKey: .tokensPerSecond)
         queued = try c.decodeIfPresent([ReportedQueuedMessage].self, forKey: .queued)?.compactMap(\.message)
+        ephemeral = try c.decodeIfPresent(Bool.self, forKey: .ephemeral)
+        unrecoverable = try c.decodeIfPresent(Bool.self, forKey: .unrecoverable)
     }
 }
 
@@ -148,6 +163,9 @@ public struct PermissionRequest: Codable, Equatable, Identifiable, Sendable {
     public let sessionId: String
     public let toolCall: JSONValue
     public let options: [PermissionOption]
+    public let ephemeral: Bool?
+
+    public var isEphemeral: Bool { ephemeral == true }
 
     public var title: String { toolCall["title"]?.string ?? toolCall["toolName"]?.string ?? "도구 실행" }
     public var detail: String? {
@@ -167,9 +185,12 @@ public struct OpenSnapshot: Codable, Equatable, Sendable {
     public let permissions: [PermissionRequest]
     /// Raw `PermissionMode` value; absent from bridges without `session.setPermissionMode`.
     public let permissionMode: String?
+    public let ephemeral: Bool?
+
+    public var isEphemeral: Bool { ephemeral == true }
 
     public init(sessionId: String, cwd: String, configOptions: [ConfigOption], running: Bool, seq: Int, reset: Bool,
-                updates: [SequencedUpdate], permissions: [PermissionRequest], permissionMode: String? = nil) {
+                updates: [SequencedUpdate], permissions: [PermissionRequest], permissionMode: String? = nil, ephemeral: Bool? = nil) {
         self.sessionId = sessionId
         self.cwd = cwd
         self.configOptions = configOptions
@@ -179,6 +200,7 @@ public struct OpenSnapshot: Codable, Equatable, Sendable {
         self.updates = updates
         self.permissions = permissions
         self.permissionMode = permissionMode
+        self.ephemeral = ephemeral
     }
 }
 

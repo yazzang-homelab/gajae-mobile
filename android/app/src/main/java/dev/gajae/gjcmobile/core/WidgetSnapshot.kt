@@ -47,15 +47,17 @@ data class WidgetHost(
             waiting: List<PermissionRequest>,
             now: Instant,
         ): WidgetHost {
-            val waitingBySession = waiting.groupingBy { it.sessionId }.eachCount()
+            val persistentSessions = sessions.filter { !it.ephemeral }
+            val persistentWaiting = waiting.filter { !it.ephemeral }
+            val waitingBySession = persistentWaiting.groupingBy { it.sessionId }.eachCount()
             val before = previous?.sessions.orEmpty().associateBy { it.sessionId }
-            val listed = sessions.map { summary ->
+            val listed = persistentSessions.map { summary ->
                 val running = summary.running == true
                 val prior = before[summary.sessionId]
                 WidgetSession(
                     sessionId = summary.sessionId,
                     cwd = summary.cwd,
-                    label = summary.title?.takeIf { it.isNotBlank() } ?: summary.cwd.substringAfterLast('/').ifEmpty { tr("세션", "Session", "会话") },
+                    label = summary.title?.takeIf { it.isNotBlank() } ?: summary.cwd.substringAfterLast('/').takeIf { it.isNotBlank() }.orEmpty(),
                     running = running,
                     waiting = waitingBySession[summary.sessionId] ?: 0,
                     endedAt = when {
@@ -69,7 +71,7 @@ data class WidgetHost(
             // An ask in a session past the first page of the list still counts.
             val unlisted = waitingBySession.filterKeys { it !in listedIds }.map { (sessionId, count) ->
                 before[sessionId]?.copy(waiting = count, running = true, endedAt = null)
-                    ?: WidgetSession(sessionId, "", tr("세션", "Session", "会话"), running = true, waiting = count, endedAt = null)
+                    ?: WidgetSession(sessionId, "", "", running = true, waiting = count, endedAt = null)
             }
             val kept = (unlisted + listed).filter {
                 it.waiting > 0 || it.running || (it.endedAt != null && Duration.between(it.endedAt, now) < ENDED_MEMORY)
@@ -118,7 +120,7 @@ data class WidgetSession(
             return WidgetSession(
                 sessionId = json["sessionId"].str ?: return null,
                 cwd = json["cwd"].str ?: "",
-                label = json["label"].str ?: tr("세션", "Session", "会话"),
+                label = json["label"].str.orEmpty(),
                 running = json["running"].bool ?: false,
                 waiting = json["waiting"].int ?: 0,
                 endedAt = json["endedAt"].str?.let(::parseInstant),
@@ -153,7 +155,10 @@ data class WidgetState(
         val waiting: Int,
         /** Observation time for WAITING/RUNNING/UNCONFIRMED, end time for ENDED. */
         val at: Instant?,
-    )
+    ) {
+        /** What the widget draws: an unnamed session falls back to the current language's label. */
+        val displayLabel: String get() = label.ifBlank { tr("세션", "Session", "会话") }
+    }
 
     /** Big status line: what to do, never a reassuring number that may be stale. */
     val headline: String

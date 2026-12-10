@@ -22,6 +22,8 @@ import dev.gajae.gjcmobile.core.SessionTranscript
 import dev.gajae.gjcmobile.core.TranscriptItem
 import dev.gajae.gjcmobile.core.bool
 import dev.gajae.gjcmobile.core.get
+import dev.gajae.gjcmobile.core.hostTurnInterruptMessage
+import dev.gajae.gjcmobile.core.remoteErrorMessage
 import dev.gajae.gjcmobile.core.promptBlocks
 import dev.gajae.gjcmobile.core.str
 import kotlinx.coroutines.CoroutineScope
@@ -40,6 +42,7 @@ class ChatModel(
     private val initialTitle: String?,
     private val connection: HostConnection,
     private val scope: CoroutineScope,
+    val ephemeral: Boolean = false,
 ) {
     private val transcript = SessionTranscript()
 
@@ -99,14 +102,16 @@ class ChatModel(
      *  it, so it never reached the model) puts it back in the composer. See [SentPrompt]. */
     private var promptInTurn: SentPrompt<HeldPhotoMessage>? = null
     var errorMessage by mutableStateOf<String?>(null)
+    var unrecoverable by mutableStateOf(false); private set
     var isVisible = false
 
-    val title: String get() = transcriptTitle ?: initialTitle ?: tr("새 세션", "New session", "新会话")
+    val title: String
+        get() = transcriptTitle ?: initialTitle ?: if (ephemeral) tr("임시 채팅", "Temporary chat", "临时聊天") else tr("새 세션", "New session", "新会话")
     val connected: Boolean get() = connection.connectedClient != null
     val hasQueuedSteer: Boolean get() = queued.any { !it.followUp }
     val canSend: Boolean
         get() {
-            if (sending || !connected) return false
+            if (sending || !connected || unrecoverable) return false
             return draft.isNotBlank() || attachments.isNotEmpty()
         }
 
@@ -119,15 +124,42 @@ class ChatModel(
         configOptions = transcript.configOptions
         transcriptTitle = transcript.title
         permissionMode = transcript.permissionMode
+        if (ephemeral && transcript.ephemeralUnrecoverable && !unrecoverable) {
+            markUnrecoverable()
+        }
     }
+
+    private fun markUnrecoverable() {
+        transcript.markEphemeralUnrecoverable()
+        unrecoverable = true
+        running = false
+        phase = "idle"
+        permissions = emptyList()
+        heldPhotoMessage = null
+        sentQueue = emptyList()
+        hostQueue = hostQueue?.let { emptyList() }
+        closeBtw()
+        connection.dropEphemeralLocally(sessionId)
+    }
+
+    private fun isUnrecoverableError(e: BridgeException.Remote): Boolean =
+        ephemeral && (e.reason == "ephemeral_session_unrecoverable" || e.code == -32022)
 
     // Session lifecycle
 
     suspend fun open(using: BridgeClient? = null) {
+        if (ephemeral && unrecoverable) return
         val client = using ?: connection.connectedClient ?: return
         loading = items.isEmpty()
         try {
-            apply(client.openSession(sessionId, cwd, transcript.lastSeq))
+            apply(client.openSession(sessionId, cwd, transcript.lastSeq, ephemeral = ephemeral))
+        } catch (e: BridgeException.Remote) {
+            if (isUnrecoverableError(e)) {
+                markUnrecoverable()
+                errorMessage = null
+            } else {
+                show(e)
+            }
         } catch (e: Exception) {
             show(e)
         } finally {
@@ -139,12 +171,45 @@ class ChatModel(
      * The bridge answers -32002 when gjc dropped this process's attachment to the session. Reopen once
      * and retry instead of surfacing "SDK session attachment is stale".
      */
-    private suspend fun <T> reopening(client: BridgeClient, body: suspend () -> T): T = try {
-        body()
-    } catch (e: BridgeException.Remote) {
-        if (e.code != -32002) throw e
-        apply(client.openSession(sessionId, cwd, transcript.lastSeq))
-        body()
+    private suspend fun <T> reopening(client: BridgeClient, body: suspend () -> T): T {
+        if (ephemeral && unrecoverable) {
+            throw BridgeException.Remote(-32022, "ephemeral_session_unrecoverable", "ephemeral_session_unrecoverable")
+        }
+        return try {
+            body()
+        } catch (e: BridgeException.Remote) {
+            if (isUnrecoverableError(e)) {
+                markUnrecoverable()
+                throw e
+            }
+            if (e.code != -32002) throw e
+            try {
+                apply(client.openSession(sessionId, cwd, transcript.lastSeq, ephemeral = ephemeral))
+            } catch (reopenErr: BridgeException.Remote) {
+                if (isUnrecoverableError(reopenErr)) markUnrecoverable()
+                throw reopenErr
+            }
+            body()
+        }
+    }
+
+    /** Reconciles an off-screen ephemeral chat after reconnect: refreshes running/permissions or marks it lost. */
+    suspend fun reconcileBackgroundEphemeral(using: BridgeClient) {
+        if (!ephemeral || unrecoverable || isVisible || heldPhotoMessage != null) return
+        try {
+            val snapshot = using.openSession(sessionId, cwd, transcript.lastSeq, ephemeral = true)
+            apply(snapshot)
+            if (!isVisible && heldPhotoMessage == null) {
+                runCatching { using.closeSession(sessionId) }
+            }
+        } catch (e: BridgeException.Remote) {
+            if (isUnrecoverableError(e)) {
+                markUnrecoverable()
+                errorMessage = null
+            }
+        } catch (_: Exception) {
+            // Transient transport drop: wait for the next reconnect or explicit open.
+        }
     }
 
     fun apply(snapshot: OpenSnapshot) {
@@ -153,6 +218,7 @@ class ChatModel(
         // Its turn end may have come while this chat was away (reconnect, back from the background).
         settlePrompt(snapshot.updates, turnOver = !snapshot.running)
         publish()
+        if (ephemeral && !unrecoverable) connection.syncEphemeralPermissions(sessionId, snapshot.permissions)
         sendHeldPhotoMessageIfIdle()
     }
 
@@ -188,6 +254,15 @@ class ChatModel(
     }
 
     fun apply(status: SessionStatus) {
+        if (ephemeral && status.unrecoverable) {
+            markUnrecoverable()
+            return
+        }
+        if (ephemeral && !isVisible) {
+            transcript.applyStatus(running = status.running)
+            running = transcript.running
+            phase = transcript.phase
+        }
         val queue = status.queued ?: return
         hostQueue = queue
         hostQueueAtMs = System.currentTimeMillis()
@@ -203,6 +278,10 @@ class ChatModel(
 
     fun leave() {
         isVisible = false
+        if (ephemeral && unrecoverable) {
+            connection.dropEphemeralLocally(sessionId)
+            return
+        }
         // Without the subscription the end of the turn would not arrive and the held message would wait for the
         // chat to be opened again.
         if (heldPhotoMessage != null || heldInFlight) return
@@ -404,7 +483,7 @@ class ChatModel(
                 publish()
             } else if (e.code == -32004 && e.reason == "host_turn") {
                 // Not a failure: the turn keeps running and the waiting steers reach it at its next step.
-                transcript.appendNotice(e.message ?: "")
+                transcript.appendNotice(hostTurnInterruptMessage())
                 publish()
             } else {
                 show(e)
@@ -436,7 +515,7 @@ class ChatModel(
             stopped = true
         } catch (e: BridgeException.Remote) {
             // Only the terminal can stop this turn (gjc lets a client stop only its own runs): it runs on.
-            if (e.code == -32004 && e.reason == "host_turn") transcript.appendNotice(e.message ?: "") else show(e)
+            if (e.code == -32004 && e.reason == "host_turn") transcript.appendNotice(e.userMessage()) else show(e)
         } catch (e: Exception) {
             show(e)
         } finally {
@@ -524,10 +603,15 @@ class ChatModel(
         }
     }
 
+    fun startFreshChatAfterUnrecoverable() {
+        connection.dropEphemeralLocally(sessionId)
+        connection.startNewChat(cwd)
+    }
+
     // /btw side chat
 
     fun openBtw() {
-        if (btw != null) return
+        if (unrecoverable || btw != null) return
         btw = BtwConversation()
         btwEpoch++
     }
@@ -565,6 +649,10 @@ class ChatModel(
 
     /** Forks this session and opens the copy with the side chat as its draft, so it can be continued there. */
     fun launchForkBtw() {
+        if (ephemeral) {
+            errorMessage = remoteErrorMessage("ephemeral_operation_unsupported", "")
+            return
+        }
         val conversation = btw?.takeIf { it.hasAnswer && !it.isPending } ?: return
         scope.launch {
             sending = true

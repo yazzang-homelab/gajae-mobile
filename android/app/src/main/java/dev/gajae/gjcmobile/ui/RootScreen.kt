@@ -154,8 +154,33 @@ private fun Sidebar(model: AppModel, connection: HostConnection, onClose: () -> 
             item { SectionHeader(tr("승인 대기", "Waiting for approval", "待批准")) }
             items(connection.permissions, key = { "p" + it.requestId }) { request ->
                 TextButton(onClick = {
-                    connection.sessions.firstOrNull { it.sessionId == request.sessionId }?.let { connection.activeChat = connection.chat(it); onClose() }
+                    connection.chatForPermission(request.sessionId)?.let { connection.activeChat = it; onClose() }
                 }) { Text(request.title, color = Palette.strawGold, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+            }
+        }
+        if (connection.ephemeralChats.isNotEmpty()) {
+            item { SectionHeader(tr("임시 채팅 (저장 안 됨)", "Temporary chats (not saved)", "临时聊天（不保存）")) }
+            items(connection.ephemeralChats, key = { "eph-" + it.sessionId }) { chat ->
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth().clip(CardShape)
+                        .background(if (chat.sessionId == connection.activeChat?.sessionId) Palette.shellLine else Palette.shell)
+                        .combinedClickable(onClick = { connection.activeChat = chat; onClose() })
+                        .padding(12.dp),
+                ) {
+                    Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Text(chat.title, color = Palette.strawGold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Text(displayPath(chat.cwd), style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = Palette.muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    }
+                    if (chat.running) {
+                        CircularProgressIndicator(Modifier.size(16.dp), color = Palette.visorGreen, strokeWidth = 2.dp)
+                    } else {
+                        IconButton(onClick = { scope.launch { runCatching { connection.delete(chat.sessionId) }.onFailure { error = it.userMessage() } } }) {
+                            Icon(Icons.Filled.Close, contentDescription = tr("임시 채팅 종료", "End temporary chat", "结束临时聊天"), tint = Palette.muted)
+                        }
+                    }
+                }
+                Spacer(Modifier.size(6.dp))
             }
         }
         item {

@@ -18,6 +18,8 @@ final class HostConnection {
     private(set) var status: Status = .idle
     private(set) var info: HostInfo?
     private(set) var sessions: [SessionSummary]
+    /// In-memory temporary chats on this connection; never persisted to SessionCache, widgets or OS notifications.
+    private(set) var ephemeralChats: [ChatModel] = []
     private(set) var permissions: [PermissionRequest] = []
     private(set) var chats: [String: ChatModel] = [:]
     private(set) var nextCursor: String?
@@ -164,12 +166,16 @@ final class HostConnection {
                 // Drops asks remembered from before a disconnect that were settled meanwhile.
                 permissions = pending.map { live[$0.requestId] ?? $0 }
                     + permissions.filter { arrivedSinceAttach.contains($0.requestId) && !listed.contains($0.requestId) }
-                for request in pending { notify(alerts.permission(request)) }
+                for request in pending where !request.isEphemeral && chats[request.sessionId]?.ephemeral != true { notify(alerts.permission(request)) }
                 waitingKnown = true
             }
             await refreshSessions()
             // A chat holding a photo message stays subscribed after it is left (see ChatModel.leave).
             for chat in chats.values where chat.isVisible || chat.heldPhotoMessage != nil { await chat.open(using: client) }
+            // Reconcile off-screen ephemeral chats so finished turns, pending asks, or bridge restarts reflect immediately.
+            for chat in ephemeralChats where !chat.isVisible && chat.heldPhotoMessage == nil && !chat.unrecoverable {
+                await chat.reconcileBackgroundEphemeral(using: client)
+            }
         }
     }
 
@@ -178,24 +184,34 @@ final class HostConnection {
         case let .sessionUpdate(sessionId, update):
             chats[sessionId]?.apply(update)
         case let .permissionRequest(request):
+            if request.isEphemeral, chats[request.sessionId] == nil { return }
             permissions.removeAll { $0.requestId == request.requestId }
             permissions.append(request)
             arrivedSinceAttach.insert(request.requestId)
             chats[request.sessionId]?.add(permission: request)
-            notify(alerts.permission(request))
-            recordWidget()
+            let isEphemeral = request.isEphemeral || chats[request.sessionId]?.ephemeral == true
+            if !isEphemeral {
+                notify(alerts.permission(request))
+                recordWidget()
+            }
         case let .permissionResolved(requestId, sessionId):
+            let wasEphemeral = permissions.first(where: { $0.requestId == requestId })?.isEphemeral == true || chats[sessionId]?.ephemeral == true
             permissions.removeAll { $0.requestId == requestId }
             chats[sessionId]?.removePermission(requestId)
-            ActivityNotifier.shared.withdrawAsk(requestId)
-            recordWidget()
+            if !wasEphemeral {
+                ActivityNotifier.shared.withdrawAsk(requestId)
+                recordWidget()
+            }
         case let .sessionStatus(status):
-            if let index = sessions.firstIndex(where: { $0.sessionId == status.sessionId }) {
+            let isEphemeral = status.isEphemeral || chats[status.sessionId]?.ephemeral == true
+            if !isEphemeral, let index = sessions.firstIndex(where: { $0.sessionId == status.sessionId }) {
                 sessions[index] = sessions[index].with(status: status)
             }
             chats[status.sessionId]?.apply(status: status)
-            notify(alerts.status(sessionId: status.sessionId, running: status.running))
-            recordWidget()
+            if !isEphemeral {
+                notify(alerts.status(sessionId: status.sessionId, running: status.running))
+                recordWidget()
+            }
         case let .disconnected(reason):
             client = nil
             listKnown = false
@@ -252,7 +268,8 @@ final class HostConnection {
     /// a search or missing the waiting asks would show the widget a false "nothing waiting".
     func recordWidget() {
         guard status == .connected, listKnown, waitingKnown, searchQuery.isEmpty else { return }
-        WidgetStore.observe(host: host, sessions: sessions, waiting: permissions)
+        let persistentWaiting = permissions.filter { !$0.isEphemeral && chats[$0.sessionId]?.ephemeral != true }
+        WidgetStore.observe(host: host, sessions: sessions, waiting: persistentWaiting)
     }
 
     /// Server-side title/id/cwd search; the bridge filters, the phone does not hold every session.
@@ -281,6 +298,9 @@ final class HostConnection {
 
     /// Copies a session (gjc `session/fork`) and returns the open copy.
     func fork(sessionId: String) async throws -> ChatModel {
+        if chats[sessionId]?.ephemeral == true {
+            throw BridgeError.remote(code: -32020, message: "임시 세션은 저장된 기록이 없어 포크할 수 없습니다.", reason: "ephemeral_operation_unsupported")
+        }
         guard let client = connectedClient else { throw BridgeError.disconnected }
         let snapshot = try await client.forkSession(sessionId)
         let source = sessions.first { $0.sessionId == sessionId }
@@ -292,14 +312,49 @@ final class HostConnection {
         return chat
     }
 
-    /// Deletes the saved session on the host. The bridge refuses while a turn is running.
+    /// Deletes the session on the host (or tears down an in-memory ephemeral session). The bridge refuses while a turn is running.
     func delete(sessionId: String) async throws {
-        guard let client = connectedClient else { throw BridgeError.disconnected }
-        try await client.deleteSession(sessionId)
+        let chat = chats[sessionId]
+        let isEphemeral = chat?.ephemeral == true
+        if isEphemeral, chat?.unrecoverable == true {
+            if let client = connectedClient { try? await client.deleteSession(sessionId, ephemeral: true) }
+        } else {
+            guard let client = connectedClient else { throw BridgeError.disconnected }
+            do {
+                try await client.deleteSession(sessionId, ephemeral: isEphemeral)
+            } catch let BridgeError.remote(code, _, reason)
+                where isEphemeral && (code == -32022 || code == -32002 || reason == "ephemeral_session_unrecoverable" || reason == "not_found")
+            {
+                // Ephemeral session already vanished (e.g. after bridge restart); clear local state cleanly.
+            }
+        }
         chats[sessionId] = nil
+        ephemeralChats.removeAll { $0.sessionId == sessionId }
+        permissions.removeAll { $0.sessionId == sessionId }
         if activeChat?.sessionId == sessionId { activeChat = nil }
-        sessions.removeAll { $0.sessionId == sessionId }
-        cache.save(sessions, hostId: host.hostId)
+        if !isEphemeral {
+            sessions.removeAll { $0.sessionId == sessionId }
+            cache.save(sessions, hostId: host.hostId)
+        }
+    }
+
+    /// Keeps in-app sidebar/badge permissions for an owned ephemeral chat in sync without notifications or widgets.
+    func syncEphemeralPermissions(sessionId: String, active: [PermissionRequest]) {
+        guard chats[sessionId]?.ephemeral == true else { return }
+        permissions.removeAll { $0.sessionId == sessionId }
+        permissions.append(contentsOf: active)
+    }
+
+    /// Drops an unrecoverable ephemeral chat from the active in-memory sidebar without disturbing an open read-only view.
+    func dropEphemeralLocally(sessionId: String) {
+        ephemeralChats.removeAll { $0.sessionId == sessionId }
+        permissions.removeAll { $0.sessionId == sessionId }
+        if activeChat?.sessionId != sessionId { chats[sessionId] = nil }
+    }
+
+    func chatForPermission(sessionId: String) -> ChatModel? {
+        if let eph = ephemeralChats.first(where: { $0.sessionId == sessionId }) { return eph }
+        return sessions.first(where: { $0.sessionId == sessionId }).map { chat(for: $0) }
     }
 
     /// Mirrors a successful `/rename` into the list and the offline cache right away. The host already wrote the
@@ -330,14 +385,26 @@ final class HostConnection {
         return chat
     }
 
-    func createSession(cwd: String?) async throws -> ChatModel {
+    func createSession(cwd: String?, ephemeral: Bool = false) async throws -> ChatModel {
         guard let client = connectedClient else { throw BridgeError.disconnected }
-        let snapshot = try await client.newSession(cwd: cwd?.isEmpty == false ? cwd : nil)
-        let chat = ChatModel(sessionId: snapshot.sessionId, cwd: snapshot.cwd, title: nil, connection: self)
+        if ephemeral, info?.supportsEphemeralSessions != true {
+            throw BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported")
+        }
+        let snapshot = try await client.newSession(cwd: cwd?.isEmpty == false ? cwd : nil, ephemeral: ephemeral)
+        if ephemeral, !snapshot.isEphemeral {
+            try? await client.deleteSession(snapshot.sessionId)
+            throw BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported")
+        }
+        let chat = ChatModel(sessionId: snapshot.sessionId, cwd: snapshot.cwd, title: nil, connection: self, ephemeral: ephemeral)
         chat.apply(snapshot: snapshot)
         chats[snapshot.sessionId] = chat
-        sessions.insert(SessionSummary(sessionId: snapshot.sessionId, cwd: snapshot.cwd, title: nil,
-                                       updatedAt: ISO8601DateFormatter().string(from: Date()), running: false), at: 0)
+        if ephemeral {
+            ephemeralChats.removeAll { $0.sessionId == snapshot.sessionId }
+            ephemeralChats.insert(chat, at: 0)
+        } else {
+            sessions.insert(SessionSummary(sessionId: snapshot.sessionId, cwd: snapshot.cwd, title: nil,
+                                           updatedAt: ISO8601DateFormatter().string(from: Date()), running: false), at: 0)
+        }
         return chat
     }
 }

@@ -725,3 +725,20 @@ describe.skipIf(!hasTmux)("TmuxLauncher.hosts", () => {
 		expect(await launcher.hosts(sid, cwd)).toBe(false);
 	});
 });
+
+describe.if(hasTmux)("ephemeral sessions bypass tmux (#24)", () => {
+	test("ephemeral session.new opens directly over ACP without spawning a tmux window", async () => {
+		const { client, windows } = await tmuxBridge({ server: true });
+		const eph = await client.request("session.new", { ephemeral: true });
+		expect(eph.ephemeral).toBe(true);
+		expect(eph.sessionId).not.toMatch(/^tui-/);
+		expect(windows()).toEqual([]);
+		expect((await client.request("session.list", {})).sessions).toEqual([]);
+		// Ordinary persistent session still opens in a tmux window.
+		const normal = await client.request("session.new", {});
+		expect(normal.ephemeral).toBeUndefined();
+		expect(normal.sessionId).toMatch(/^tui-/);
+		expect(windows()).toHaveLength(1);
+		client.close();
+	});
+});

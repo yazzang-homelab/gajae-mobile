@@ -45,18 +45,24 @@ class HostConnection(
         data object Idle : Status()
         data object Connecting : Status()
         data object Connected : Status()
-        data class Failed(val reason: String) : Status()
+        /** Holds [error] itself so [reason] follows later language switches. */
+        data class Failed(val error: Throwable) : Status() {
+            val reason: String get() = error.userMessage()
+        }
     }
 
     var host by mutableStateOf(host); private set
     var status by mutableStateOf<Status>(Status.Idle); private set
     var info by mutableStateOf<HostInfo?>(null); private set
     var sessions by mutableStateOf<List<SessionSummary>>(emptyList()); private set
+    /** In-memory temporary chats on this connection; never persisted to saved lists, widgets or OS notifications. */
+    var ephemeralChats by mutableStateOf<List<ChatModel>>(emptyList()); private set
     var permissions by mutableStateOf<List<PermissionRequest>>(emptyList()); private set
     var nextCursor by mutableStateOf<String?>(null); private set
     var loadingMore by mutableStateOf(false); private set
     /** Why the last session-list request failed while the connection stayed up (an error reply from the bridge). */
-    var listError by mutableStateOf<String?>(null); private set
+    private var listFailure by mutableStateOf<Throwable?>(null)
+    val listError: String? get() = listFailure?.userMessage()
     var searchQuery by mutableStateOf(""); private set
     /** The host home's chat (null shows the new-chat composer) and that composer's directory. */
     var activeChat by mutableStateOf<ChatModel?>(null)
@@ -87,7 +93,7 @@ class HostConnection(
         eventJob?.cancel()
         client?.close()
         client = null
-        listError = null
+        listFailure = null
         status = Status.Idle
     }
 
@@ -118,12 +124,12 @@ class HostConnection(
             } catch (e: BridgeException.Rejected) {
                 // A cancelled loop must not overwrite the state of whatever replaced it (e.g. an adopted pairing).
                 currentCoroutineContext().ensureActive()
-                status = Status.Failed(e.userMessage())
+                status = Status.Failed(e)
                 return // unpaired: retrying cannot help
             } catch (e: Exception) {
                 if (e is CancellationException) throw e
                 currentCoroutineContext().ensureActive()
-                status = Status.Failed(e.userMessage())
+                status = Status.Failed(e)
                 delay(backoff.failedDial())
             }
         }
@@ -136,7 +142,7 @@ class HostConnection(
         this.client?.takeIf { it !== client }?.close()
         this.client = client
         status = Status.Connected
-        listError = null
+        listFailure = null
         listKnown = false
         waitingKnown = false
         arrivedSinceAttach.clear()
@@ -155,12 +161,16 @@ class HostConnection(
                 // Drops asks remembered from before a disconnect that were settled meanwhile.
                 permissions = pending.map { live[it.requestId] ?: it } +
                     permissions.filter { it.requestId in arrivedSinceAttach && it.requestId !in listed }
-                pending.forEach { notify(alerts.permission(it)) }
+                pending.filter { !it.ephemeral && chats[it.sessionId]?.ephemeral != true }.forEach { notify(alerts.permission(it)) }
                 waitingKnown = true
             }
             refreshSessions()
             // A chat holding a photo message stays subscribed after it is left (see ChatModel.leave).
             chats.values.filter { it.isVisible || it.heldPhotoMessage != null }.forEach { it.open(client) }
+            // Reconcile off-screen ephemeral chats so finished turns, pending asks, or bridge restarts reflect immediately.
+            ephemeralChats.toList()
+                .filter { !it.isVisible && it.heldPhotoMessage == null && !it.unrecoverable }
+                .forEach { it.reconcileBackgroundEphemeral(client) }
         }
     }
 
@@ -168,30 +178,43 @@ class HostConnection(
         when (event) {
             is BridgeEvent.SessionUpdate -> chats[event.sessionId]?.apply(event.update)
             is BridgeEvent.Permission -> {
+                if (event.request.ephemeral && chats[event.request.sessionId] == null) return
                 permissions = permissions.filter { it.requestId != event.request.requestId } + event.request
                 arrivedSinceAttach += event.request.requestId
                 chats[event.request.sessionId]?.add(event.request)
-                notify(alerts.permission(event.request))
-                recordWidget()
+                val isEphemeral = event.request.ephemeral || chats[event.request.sessionId]?.ephemeral == true
+                if (!isEphemeral) {
+                    notify(alerts.permission(event.request))
+                    recordWidget()
+                }
             }
             is BridgeEvent.PermissionResolved -> {
+                val wasEphemeral = permissions.firstOrNull { it.requestId == event.requestId }?.ephemeral == true ||
+                    chats[event.sessionId]?.ephemeral == true
                 permissions = permissions.filter { it.requestId != event.requestId }
                 chats[event.sessionId]?.removePermission(event.requestId)
-                notifier.withdrawAsk(event.requestId)
-                recordWidget()
+                if (!wasEphemeral) {
+                    notifier.withdrawAsk(event.requestId)
+                    recordWidget()
+                }
             }
             is BridgeEvent.Status -> {
-                sessions = sessions.map { if (it.sessionId == event.status.sessionId) it.with(event.status) else it }
+                val isEphemeral = event.status.ephemeral || chats[event.status.sessionId]?.ephemeral == true
+                if (!isEphemeral) {
+                    sessions = sessions.map { if (it.sessionId == event.status.sessionId) it.with(event.status) else it }
+                }
                 chats[event.status.sessionId]?.apply(event.status)
-                notify(alerts.status(event.status.sessionId, event.status.running))
-                recordWidget()
+                if (!isEphemeral) {
+                    notify(alerts.status(event.status.sessionId, event.status.running))
+                    recordWidget()
+                }
             }
             is BridgeEvent.Disconnected -> {
                 client = null
                 listKnown = false
                 waitingKnown = false
-                listError = null
-                status = Status.Failed(event.reason)
+                listFailure = null
+                status = Status.Failed(event.cause ?: BridgeException.Disconnected())
                 // A drop right after attaching waits before the next dial (see ReconnectBackoff).
                 ensureConnected(backoff.dropped(SystemClock.elapsedRealtime()))
             }
@@ -217,7 +240,7 @@ class HostConnection(
             alerts.sessions(list.sessions).forEach(::notify)
             sessions = list.sessions
             nextCursor = list.nextCursor
-            listError = null
+            listFailure = null
             if (searchQuery.isEmpty()) {
                 listKnown = true
                 recordWidget()
@@ -232,14 +255,15 @@ class HostConnection(
         when (SessionListFailure.classify(e)) {
             SessionListFailure.Cancelled -> throw e
             SessionListFailure.Disconnected -> Unit // the event stream reports the drop and reconnects
-            SessionListFailure.Remote -> listError = e.userMessage()
-            SessionListFailure.Transport -> status = Status.Failed(e.userMessage())
+            SessionListFailure.Remote -> listFailure = e
+            SessionListFailure.Transport -> status = Status.Failed(e)
         }
     }
 
     private fun recordWidget() {
         if (status != Status.Connected || !listKnown || !waitingKnown || searchQuery.isNotEmpty()) return
-        widget.observe(host, sessions, permissions)
+        val persistentPermissions = permissions.filter { !it.ephemeral && chats[it.sessionId]?.ephemeral != true }
+        widget.observe(host, sessions, persistentPermissions)
     }
 
     /** Server-side title/id/cwd search. */
@@ -268,7 +292,7 @@ class HostConnection(
             alerts.sessions(page.sessions).forEach(::notify)
             sessions = sessions + page.sessions.filter { it.sessionId !in known }
             nextCursor = page.nextCursor
-            listError = null
+            listFailure = null
         } catch (e: Exception) {
             handleListFailure(e)
         } finally {
@@ -276,30 +300,78 @@ class HostConnection(
         }
     }
 
-    /** Deletes the saved session on the host. The bridge refuses while a turn is running. */
+    /** Deletes the session on the host (or tears down an in-memory ephemeral session). The bridge refuses while a turn is running. */
     suspend fun delete(sessionId: String) {
-        val client = connectedClient ?: throw BridgeException.Disconnected()
-        client.deleteSession(sessionId)
+        val chat = chats[sessionId]
+        val isEphemeral = chat?.ephemeral == true
+        val client = connectedClient
+        if (isEphemeral && chat?.unrecoverable == true) {
+            if (client != null) runCatching { client.deleteSession(sessionId, ephemeral = true) }
+        } else {
+            val activeClient = client ?: throw BridgeException.Disconnected()
+            try {
+                activeClient.deleteSession(sessionId, ephemeral = isEphemeral)
+            } catch (e: BridgeException.Remote) {
+                val alreadyGone = isEphemeral && (
+                    e.code == -32022 || e.code == -32002 ||
+                        e.reason == "ephemeral_session_unrecoverable" || e.reason == "not_found"
+                    )
+                if (!alreadyGone) throw e
+            }
+        }
         chats.remove(sessionId)
+        ephemeralChats = ephemeralChats.filter { it.sessionId != sessionId }
+        permissions = permissions.filter { it.sessionId != sessionId }
         if (activeChat?.sessionId == sessionId) activeChat = null
         sessions = sessions.filter { it.sessionId != sessionId }
+    }
+
+    /** Keeps in-app sidebar/badge permissions for an owned ephemeral chat in sync without notifications or widgets. */
+    fun syncEphemeralPermissions(sessionId: String, active: List<PermissionRequest>) {
+        if (chats[sessionId]?.ephemeral != true) return
+        permissions = permissions.filter { it.sessionId != sessionId } + active
+    }
+
+    /** Drops an unrecoverable ephemeral session from the active in-memory sidebar without disturbing an open read-only view. */
+    fun dropEphemeralLocally(sessionId: String) {
+        ephemeralChats = ephemeralChats.filter { it.sessionId != sessionId }
+        permissions = permissions.filter { it.sessionId != sessionId }
+        if (activeChat?.sessionId != sessionId) chats.remove(sessionId)
     }
 
     fun chat(session: SessionSummary): ChatModel =
         chats.getOrPut(session.sessionId) { ChatModel(session.sessionId, session.cwd, session.title, this, scope) }
 
-    suspend fun createSession(cwd: String?): ChatModel {
+    fun chatForPermission(sessionId: String): ChatModel? =
+        ephemeralChats.firstOrNull { it.sessionId == sessionId }
+            ?: sessions.firstOrNull { it.sessionId == sessionId }?.let(::chat)
+
+    suspend fun createSession(cwd: String?, ephemeral: Boolean = false): ChatModel {
         val client = connectedClient ?: throw BridgeException.Disconnected()
-        val snapshot = client.newSession(cwd?.takeIf { it.isNotEmpty() })
-        val chat = ChatModel(snapshot.sessionId, snapshot.cwd, null, this, scope)
+        if (ephemeral && info?.ephemeralSessions != true) {
+            throw BridgeException.Remote(-32020, "ephemeral_unsupported", "ephemeral_unsupported")
+        }
+        val snapshot = client.newSession(cwd?.takeIf { it.isNotEmpty() }, ephemeral = ephemeral)
+        if (ephemeral && !snapshot.ephemeral) {
+            runCatching { client.deleteSession(snapshot.sessionId) }
+            throw BridgeException.Remote(-32020, "ephemeral_unsupported", "ephemeral_unsupported")
+        }
+        val chat = ChatModel(snapshot.sessionId, snapshot.cwd, null, this, scope, ephemeral = ephemeral)
         chat.apply(snapshot)
         chats[snapshot.sessionId] = chat
-        sessions = listOf(SessionSummary(snapshot.sessionId, snapshot.cwd, null, Instant.now().toString(), false)) + sessions
+        if (ephemeral) {
+            ephemeralChats = listOf(chat) + ephemeralChats.filter { it.sessionId != snapshot.sessionId }
+        } else {
+            sessions = listOf(SessionSummary(snapshot.sessionId, snapshot.cwd, null, Instant.now().toString(), false)) + sessions
+        }
         return chat
     }
 
     /** Copies a session (gjc `session/fork`) and returns the open copy. */
     suspend fun fork(sessionId: String, title: String?): ChatModel {
+        if (chats[sessionId]?.ephemeral == true) {
+            throw BridgeException.Remote(-32020, "ephemeral_operation_unsupported", "ephemeral_operation_unsupported")
+        }
         val client = connectedClient ?: throw BridgeException.Disconnected()
         val snapshot = client.forkSession(sessionId)
         val chat = ChatModel(snapshot.sessionId, snapshot.cwd, title?.let { tr("$it (포크)", "$it (fork)", "$it（分叉）") }, this, scope)

@@ -9,6 +9,7 @@
 | `android.yml` (릴리스 단계) | `playstore` 브랜치 푸시 또는 수동 실행 | 업로드 키로 서명된 AAB·APK, 서명 지문 출력 | `gjc-mobile-release` |
 | `appstore.yml` | `appstore` 브랜치 푸시 또는 수동 실행 | App Store 서명 아카이브·내보내기, `upload=true`면 App Store Connect 업로드 | ipa, xcodebuild 로그 |
 | `asc-submit.yml` | 수동 실행 | App Store 버전 준비·심사 제출(`submit=false`면 상태만 출력) | - |
+| `asc-certs.yml` | 수동 실행 | 팀 인증서 목록(`list`), 목록을 보고 고른 개발 인증서 폐기(`revoke`, `ids`) | - |
 | `play-submit.yml` | 수동 실행 | `android.yml` 실행의 AAB를 Google Play에 올리고 트랙에 출시(`submit=false`면 상태만 출력) | - |
 | Xcode Cloud | App Store Connect에서 설정(3절) | iOS 빌드·아카이브, TestFlight 업로드 | TestFlight 빌드 |
 
@@ -19,7 +20,7 @@
 | iOS OTA | `MARKETING_VERSION` (`ios/project.yml`) | `ci.yml`의 `run_number` |
 | App Store | 같음 | `appstore.yml`의 `run_number` + `000` |
 | Xcode Cloud | 같음 | Xcode Cloud가 매기는 `CI_BUILD_NUMBER`(App Store Connect의 Xcode Cloud 설정에서 다음 번호를 지정. 이미 올린 빌드보다 크게) |
-| Google Play | `-PversionName` (기본 `1.0.8`) | `android.yml`의 `run_number` + `000` |
+| Google Play | `-PversionName` (기본 `1.0.9`) | `android.yml`의 `run_number` + `000` |
 
 스토어 빌드 번호에 `000`을 붙이는 이유는 OTA로 설치한 빌드보다 항상 커서 충돌하지 않게 하기 위해서입니다.
 
@@ -57,6 +58,7 @@ GitHub Actions의 macOS 러너가 결제/지출 한도로 멈출 수 있어(2026
 ### App Store
 
 - 서명은 App Store Connect API 키를 쓰는 자동 클라우드 서명(`-allowProvisioningUpdates`)입니다. 저장소에 `.p12`를 두지 않습니다.
+- 러너는 실행마다 빈 키체인으로 시작하므로, 아카이브할 때 xcodebuild가 Apple Development 인증서를 새로 만듭니다. 그대로 두면 계정 한도까지 쌓여 다음 아카이브가 `reached the maximum number of certificates`로 실패합니다(#134). 그래서 `appstore.yml`은 아카이브 전에 계정의 개발 인증서 ID와 러너 키체인 해시를 스냅숏으로 남기고(`tools/asc_certs.py snapshot`, `continue-on-error: true`라 일시 오류로 아카이브를 막지 않음), 아카이브 직전 `security find-identity -v -p codesigning`을 로그에 남깁니다. 마지막 단계(`if: always()`)의 `revoke-new`는 스냅숏 뒤에 생겼고 이 실행 동안 러너 키체인에 새로 추가된 개발 인증서만 폐기합니다(스냅숏이 없으면 건너뜀). 이미 쌓였으면 `gh workflow run asc-certs.yml -f command=list`로 목록을 보고, 확인한 ID만 `-f command=revoke -f ids="<id> <id>"`로 폐기합니다. `revoke`·`revoke-new`는 저장소 변수 `ASC_PROTECTED_CERT_IDS`(예: OTA 개발 인증서 ID, 공백·쉼표 구분)가 비어 있으면 아무것도 폐기하지 않고 멈추며(fail-closed), 보호 ID·직접 만든 프로파일(OTA 등)이 쓰는 인증서·배포 인증서는 폐기하지 않습니다. `appstore`와 `asc-certs`는 같은 동시성 그룹(`asc-signing`)이라 아카이브 도중에 폐기가 돌지 않습니다.
 - 서명 검증만: `appstore` 브랜치에 푸시합니다(`git push origin HEAD:appstore`).
 - 업로드: 기본 브랜치에서 `gh workflow run appstore.yml -f upload=true`를 실행합니다. App Store Connect에 앱 레코드가 있어야 성공합니다.
 - 심사 제출: 업로드한 빌드가 처리되면 `gh workflow run asc-submit.yml -f version=<버전> -f build=<빌드> -f whats_new_ko=… -f whats_new_en=… [-f whats_new_zh=…] -f submit=true`. 버전 생성(또는 재사용), 빌드 지정, 모든 현지화의 What's New, 심사 정보(없으면 직전 버전에서 복사), 심사 제출을 차례로 합니다. `submit=false`는 상태만 출력합니다. 다른 제출이 대기·심사 중이거나 빌드가 `VALID`가 아니면 아무것도 바꾸지 않고 멈춥니다.

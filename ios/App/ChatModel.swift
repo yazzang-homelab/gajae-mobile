@@ -29,6 +29,8 @@ final class ChatModel: Identifiable {
     nonisolated var id: String { sessionId }
     nonisolated let sessionId: String
     let cwd: String
+    let ephemeral: Bool
+    private(set) var unrecoverable = false
     private(set) var transcript = SessionTranscript()
     private(set) var permissions: [PermissionRequest] = []
     private(set) var loading = false
@@ -93,20 +95,21 @@ final class ChatModel: Identifiable {
     private var renamedTitle: String?
     @ObservationIgnored private weak var connection: HostConnection?
 
-    init(sessionId: String, cwd: String, title: String?, connection: HostConnection) {
+    init(sessionId: String, cwd: String, title: String?, connection: HostConnection, ephemeral: Bool = false) {
         self.sessionId = sessionId
         self.cwd = cwd
+        self.ephemeral = ephemeral
         initialTitle = title
         self.connection = connection
     }
 
-    var title: String { renamedTitle ?? transcript.title ?? initialTitle ?? "새 세션" }
+    var title: String { renamedTitle ?? transcript.title ?? initialTitle ?? (ephemeral ? "임시 채팅" : "새 세션") }
     var running: Bool { transcript.running }
     var permissionMode: PermissionMode? { transcript.permissionMode }
     var connected: Bool { connection?.connectedClient != nil }
     private var trimmedDraft: String { draft.trimmingCharacters(in: .whitespacesAndNewlines) }
     var canSend: Bool {
-        guard !sending, connected else { return false }
+        guard !sending, connected, !unrecoverable else { return false }
         return !trimmedDraft.isEmpty || !attachments.isEmpty
     }
 
@@ -124,7 +127,24 @@ final class ChatModel: Identifiable {
 
     // MARK: Session lifecycle
 
+    private func isUnrecoverableError(_ error: Error) -> Bool {
+        guard ephemeral, case let BridgeError.remote(code, _, reason) = error else { return false }
+        return reason == "ephemeral_session_unrecoverable" || code == -32022
+    }
+
+    private func markUnrecoverable() {
+        transcript.markEphemeralUnrecoverable()
+        unrecoverable = true
+        permissions = []
+        heldPhotoMessage = nil
+        sentQueue = []
+        if hostQueue != nil { hostQueue = [] }
+        closeBtw()
+        connection?.dropEphemeralLocally(sessionId: sessionId)
+    }
+
     func open(using client: BridgeClient? = nil) async {
+        if ephemeral, unrecoverable { return }
         guard let client = client ?? connection?.connectedClient else { return }
         loading = transcript.items.isEmpty
         loadStartedAt = loading ? Date() : nil
@@ -133,11 +153,16 @@ final class ChatModel: Identifiable {
             loadStartedAt = nil
         }
         do {
-            let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq)
+            let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq, ephemeral: ephemeral)
             apply(snapshot: snapshot)
             await refreshInsights(using: client)
         } catch {
-            show(error)
+            if isUnrecoverableError(error) {
+                markUnrecoverable()
+                errorMessage = nil
+            } else {
+                show(error)
+            }
         }
     }
 
@@ -145,11 +170,22 @@ final class ChatModel: Identifiable {
     /// restarted or a terminal took the session over). Reopen once and retry instead of surfacing
     /// "SDK session attachment is stale" to the user.
     private func reopening<T>(_ client: BridgeClient, _ body: () async throws -> T) async throws -> T {
+        if ephemeral, unrecoverable {
+            throw BridgeError.remote(code: -32022, message: "", reason: "ephemeral_session_unrecoverable")
+        }
         do {
             return try await body()
+        } catch let error where isUnrecoverableError(error) {
+            markUnrecoverable()
+            throw error
         } catch BridgeError.remote(code: -32002, _, _) {
-            let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq)
-            apply(snapshot: snapshot)
+            do {
+                let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq, ephemeral: ephemeral)
+                apply(snapshot: snapshot)
+            } catch let error where isUnrecoverableError(error) {
+                markUnrecoverable()
+                throw error
+            }
             return try await body()
         }
     }
@@ -158,9 +194,28 @@ final class ChatModel: Identifiable {
         try await reopening(client) { try await client.sdkQuery(sessionId, op) }
     }
 
+    /// Reconciles an off-screen ephemeral chat after reconnect: refreshes running/permissions or marks it lost.
+    func reconcileBackgroundEphemeral(using client: BridgeClient) async {
+        guard ephemeral, !unrecoverable, !isVisible, heldPhotoMessage == nil else { return }
+        do {
+            let snapshot = try await client.openSession(sessionId, cwd: cwd, afterSeq: transcript.lastSeq, ephemeral: true)
+            apply(snapshot: snapshot)
+            if !isVisible, heldPhotoMessage == nil {
+                try? await client.closeSession(sessionId)
+            }
+        } catch {
+            if isUnrecoverableError(error) {
+                markUnrecoverable()
+                errorMessage = nil
+            }
+        }
+    }
+
     func apply(snapshot: OpenSnapshot) {
         transcript.apply(snapshot: snapshot)
         permissions = snapshot.permissions
+        if ephemeral, transcript.ephemeralUnrecoverable, !unrecoverable { markUnrecoverable() }
+        if ephemeral, !unrecoverable { connection?.syncEphemeralPermissions(sessionId: sessionId, active: snapshot.permissions) }
         // Its turn end may have come while this chat was away (reconnect, back from the background).
         settlePrompt(after: snapshot.updates, turnOver: !snapshot.running)
         sendHeldPhotoMessageIfIdle()
@@ -193,6 +248,7 @@ final class ChatModel: Identifiable {
         default:
             break
         }
+        if ephemeral, transcript.ephemeralUnrecoverable, !unrecoverable { markUnrecoverable() }
         // `running` covers turns started anywhere (the bridge's own and the terminal's), so this catches the end of
         // either; the bridge's -32003 holds the message again if another turn of this phone got in first.
         let kind = update.update["sessionUpdate"]?.string
@@ -204,6 +260,13 @@ final class ChatModel: Identifiable {
     }
 
     func apply(status: SessionStatus) {
+        if ephemeral, status.isUnrecoverable {
+            markUnrecoverable()
+            return
+        }
+        if ephemeral, !isVisible {
+            transcript.applyStatus(running: status.running)
+        }
         guard let queue = status.queued else { return }
         hostQueue = queue
         hostQueueAt = Date().timeIntervalSince1970
@@ -220,6 +283,10 @@ final class ChatModel: Identifiable {
 
     func leave() {
         isVisible = false
+        if ephemeral, unrecoverable {
+            connection?.dropEphemeralLocally(sessionId: sessionId)
+            return
+        }
         // Without the subscription the end of the turn would not arrive and the held message would wait for the
         // chat to be opened again.
         guard heldPhotoMessage == nil, !heldInFlight, let client = connection?.connectedClient else { return }
@@ -515,6 +582,10 @@ final class ChatModel: Identifiable {
             await setConfig(option, value: choice.value)
             transcript.appendNotice("\(option.name): \(choice.name)")
         case .askRename:
+            if ephemeral {
+                errorMessage = "임시 세션은 저장된 기록이 없어 이름을 바꿀 수 없습니다."
+                return
+            }
             renameDraft = title
             renaming = true
         case .newSession:
@@ -523,13 +594,24 @@ final class ChatModel: Identifiable {
         case let .openBtw(question):
             openBtw(question: question)
         case .forkSession:
+            if ephemeral {
+                errorMessage = "임시 세션은 저장된 기록이 없어 포크할 수 없습니다."
+                return
+            }
             guard let connection else { return }
             do { connection.present(try await connection.fork(sessionId: sessionId)) } catch { show(error) }
         case .dropSession, .deleteSession:
             if confirmation?.action != action {
-                confirmation = PendingConfirmation(
-                    title: action == .dropSession ? "이 세션을 삭제하고 새 세션을 시작할까요?" : "이 세션을 삭제할까요?",
-                    message: "호스트의 gjc 세션 기록이 지워집니다.", action: action)
+                let confirmTitle: String
+                let confirmMessage: String
+                if ephemeral {
+                    confirmTitle = action == .dropSession ? "임시 채팅을 종료하고 새 채팅을 시작할까요?" : "임시 채팅을 종료할까요?"
+                    confirmMessage = "현재 임시 채팅을 종료합니다. gjc 세션 트랜스크립트는 저장되지 않습니다."
+                } else {
+                    confirmTitle = action == .dropSession ? "이 세션을 삭제하고 새 세션을 시작할까요?" : "이 세션을 삭제할까요?"
+                    confirmMessage = "호스트의 gjc 세션 기록이 지워집니다."
+                }
+                confirmation = PendingConfirmation(title: confirmTitle, message: confirmMessage, action: action)
                 return
             }
             confirmation = nil
@@ -553,6 +635,7 @@ final class ChatModel: Identifiable {
     // MARK: /btw side chat
 
     func openBtw(question: String = "") {
+        guard !unrecoverable else { return }
         if btw == nil {
             btw = BtwConversation()
             btwEpoch += 1
@@ -594,6 +677,10 @@ final class ChatModel: Identifiable {
 
     /// Forks this session and opens the copy with the side chat as its draft, so it can be continued there.
     func forkBtw() async {
+        if ephemeral {
+            errorMessage = "임시 세션은 저장된 기록이 없어 포크할 수 없습니다."
+            return
+        }
         guard let conversation = btw, conversation.hasAnswer, let connection else { return }
         sending = true
         defer { sending = false }
@@ -621,6 +708,10 @@ final class ChatModel: Identifiable {
     }
 
     private func control(_ op: String, input: JSONValue, confirm: Bool, notice: String) async {
+        if ephemeral, op == "session.export_html" || op == "session.rename" {
+            errorMessage = "임시 세션은 저장된 기록이 없어 이 작업을 지원하지 않습니다."
+            return
+        }
         guard let client = connection?.connectedClient else { return }
         sending = true
         defer { sending = false }
@@ -691,6 +782,11 @@ final class ChatModel: Identifiable {
         } catch {
             show(error)
         }
+    }
+
+    func startFreshChatAfterUnrecoverable() {
+        connection?.dropEphemeralLocally(sessionId: sessionId)
+        connection?.requestNewChat(cwd: cwd)
     }
 
     func respond(_ request: PermissionRequest, option: PermissionOption?) async {

@@ -329,4 +329,69 @@ final class ModelTests: XCTestCase {
         XCTAssertEqual(link.json["type"], "resource_link")
         XCTAssertEqual(link.json["size"]?.int, 3)
     }
+
+    func testEphemeralModelsErrorsAndTranscriptUnrecoverable() throws {
+        let supported = try JSONDecoder().decode(
+            HostInfo.self,
+            from: Data(#"{"hostName":"pve","defaultCwd":"/w","bridgeVersion":"0.1.7","ephemeralSessions":true}"#.utf8)
+        )
+        XCTAssertTrue(supported.supportsEphemeralSessions)
+        let legacy = try JSONDecoder().decode(
+            HostInfo.self,
+            from: Data(#"{"hostName":"old","defaultCwd":"/w","bridgeVersion":"0.1.6"}"#.utf8)
+        )
+        XCTAssertFalse(legacy.supportsEphemeralSessions)
+
+        let event = BridgeEvent(name: "session.status", payload: ["sessionId": "eph-1", "running": true, "ephemeral": true])
+        guard case let .sessionStatus(status)? = event else { return XCTFail("expected sessionStatus") }
+        XCTAssertTrue(status.isEphemeral)
+        XCTAssertFalse(status.isUnrecoverable)
+
+        let lostEvent = BridgeEvent(name: "session.status", payload: ["sessionId": "eph-1", "running": false, "ephemeral": true, "unrecoverable": true])
+        guard case let .sessionStatus(lostStatus)? = lostEvent else { return XCTFail("expected lost sessionStatus") }
+        XCTAssertTrue(lostStatus.isEphemeral)
+        XCTAssertTrue(lostStatus.isUnrecoverable)
+        XCTAssertFalse(lostStatus.running)
+
+        XCTAssertTrue((BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported").errorDescription ?? "").contains("임시 세션"))
+        XCTAssertTrue((BridgeError.remote(code: -32022, message: "", reason: "ephemeral_session_unrecoverable").errorDescription ?? "").contains("복구할 수 없습니다"))
+        XCTAssertTrue((BridgeError.remote(code: -32020, message: "", reason: "ephemeral_operation_unsupported").errorDescription ?? "").contains("저장된 기록이 없어"))
+
+        var normal = SessionTranscript()
+        normal.apply(SequencedUpdate(seq: 1, update: ["sessionUpdate": "x_gjcm_agent_exit", "code": 1]))
+        XCTAssertFalse(normal.ephemeralUnrecoverable)
+
+        var ephExit = SessionTranscript()
+        ephExit.apply(SequencedUpdate(seq: 1, update: ["sessionUpdate": "x_gjcm_agent_exit", "code": 1, "ephemeralUnrecoverable": true]))
+        XCTAssertTrue(ephExit.ephemeralUnrecoverable)
+        if case let .notice(msg)? = ephExit.items.last?.kind {
+            XCTAssertTrue(msg.contains("복구할 수 없습니다"))
+            XCTAssertFalse(msg.contains("다시 시작"))
+        } else {
+            XCTFail("expected notice")
+        }
+
+        var ephTurn = SessionTranscript()
+        ephTurn.apply(SequencedUpdate(seq: 1, update: [
+            "sessionUpdate": "x_gjcm_turn_end",
+            "stopReason": "error",
+            "code": "ephemeral_session_unrecoverable",
+            "error": "gone",
+        ]))
+        XCTAssertTrue(ephTurn.ephemeralUnrecoverable)
+
+        var midTurn = SessionTranscript()
+        midTurn.markRunning()
+        XCTAssertTrue(midTurn.running)
+        midTurn.applyStatus(running: false)
+        XCTAssertFalse(midTurn.running)
+        XCTAssertEqual(midTurn.phase, "idle")
+        midTurn.applyStatus(running: true)
+        XCTAssertTrue(midTurn.running)
+        midTurn.markEphemeralUnrecoverable()
+        XCTAssertFalse(midTurn.running)
+        XCTAssertTrue(midTurn.ephemeralUnrecoverable)
+        midTurn.applyStatus(running: true)
+        XCTAssertFalse(midTurn.running)
+    }
 }

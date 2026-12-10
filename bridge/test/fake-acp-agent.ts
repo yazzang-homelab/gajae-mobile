@@ -79,7 +79,10 @@ const stateFile = process.env.FAKE_ACP_STATE;
 const sessions = new Map<string, string[]>(
 	stateFile && fs.existsSync(stateFile) ? Object.entries(JSON.parse(fs.readFileSync(stateFile, "utf8"))) : [],
 ); // sessionId → history texts
-const persist = () => stateFile && fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries(sessions)));
+const ephemeralSessions = new Set<string>();
+const failedEphemeral = new Set<string>();
+const persist = () =>
+	stateFile && fs.writeFileSync(stateFile, JSON.stringify(Object.fromEntries([...sessions].filter(([id]) => !ephemeralSessions.has(id)))));
 // Mirrors gjc's saved transcript layout (<agentDir>/sessions/<bucket>/<stamp>_<id>.jsonl, header record
 // first) that the bridge lists for resume. Like gjc, nothing is written until the first prompt.
 const agentDir = process.env.GJCM_FAKE_AGENT_DIR;
@@ -125,7 +128,7 @@ const terminalTurns = new Set<string>();
 // `orphan`: gjc no longer tracks it as the session's active prompt, so session/close does not settle it either.
 const queuedPrompts = new Map<
 	string,
-	{ steerId: string; blocks: any[]; taken?: boolean; orphan?: boolean; settle: (outcome: "consumed" | "removed" | "closed") => void }
+	{ steerId: string; blocks: any[]; taken?: boolean; orphan?: boolean; settle: (outcome: "consumed" | "removed" | "failed" | "closed") => void }
 >();
 // Sessions this process is attached to as a terminal's: a live TUI hosted them when they were loaded. Like gjc 0.20.0,
 // the attachment stays until session/close, also after that TUI ended, and session/delete refuses such a session.
@@ -226,14 +229,29 @@ async function handle(msg: any) {
 	const reply = (result: unknown) => write({ jsonrpc: "2.0", id, result });
 	switch (method) {
 		case "initialize":
-			return reply({ protocolVersion: 1, agentInfo: { name: "fake-gjc", version: String(process.pid) }, authMethods: [], agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } } });
+			return reply({
+				protocolVersion: 1,
+				...(process.env.FAKE_EPHEMERAL_UNSUPPORTED === "1" ? {} : { _meta: { gjc: { ephemeralSessions: true } } }),
+				agentInfo: { name: "fake-gjc", version: String(process.pid) },
+				authMethods: [],
+				agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true } },
+			});
 		case "session/new": {
+			const meta = params?._meta?.gjc;
+			if (meta && Object.hasOwn(meta, "ephemeral") && typeof meta.ephemeral !== "boolean") {
+				return write({ jsonrpc: "2.0", id, error: { code: -32602, message: "ACP _meta.gjc.ephemeral must be a boolean.", data: { code: "invalid_input" } } });
+			}
+			const ephemeral = meta?.ephemeral === true;
+			if (ephemeral && process.env.FAKE_EPHEMERAL_BROKER_UNSUPPORTED === "1") {
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: The broker does not support ephemeral sessions.", data: { code: "ephemeral_unsupported" } } });
+			}
 			const sessionId = `s${sessions.size + 1}`;
 			sessions.set(sessionId, []);
 			sessionCwds.set(sessionId, params.cwd);
 			attached.add(sessionId);
 			permissionModes.delete(sessionId);
-			persist();
+			if (ephemeral) ephemeralSessions.add(sessionId);
+			else persist();
 			// Like gjc's ACP session host, publish the SDK endpoint (it stays behind after session/close): the tmux tests,
 			// whose cwd is a scratch dir, check that a new window is never taken for it.
 			const sdkDir = path.join(params.cwd, ".gjc", "state", "sdk");
@@ -246,6 +264,10 @@ async function handle(msg: any) {
 			return;
 		}
 		case "session/load": {
+			if (ephemeralSessions.has(params.sessionId)) {
+				const msg = `ACP temporary session ${params.sessionId} cannot be loaded or resumed.`;
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${msg}`, data: { code: "operation_prohibited", details: msg } } });
+			}
 			if (failNextLoad.delete(params.sessionId))
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: load failed" } });
 			if (params.sessionId === "broker-lost")
@@ -280,6 +302,10 @@ async function handle(msg: any) {
 			return reply({ configOptions });
 		}
 		case "session/fork": {
+			if (ephemeralSessions.has(params.sessionId)) {
+				const missing = `Saved ACP session does not exist: ${params.sessionId}`;
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${missing}`, data: { code: "not_found", details: missing } } });
+			}
 			const source = sessions.get(params.sessionId);
 			if (!source) return write({ jsonrpc: "2.0", id, error: { code: -32002, message: "not found" } });
 			const sessionId = `s${sessions.size + 1}`;
@@ -304,6 +330,7 @@ async function handle(msg: any) {
 			return reply({});
 		}
 		case "session/delete": {
+			if (process.env.FAKE_DELAY_DELETE_MS) await Bun.sleep(Number(process.env.FAKE_DELAY_DELETE_MS));
 			if (terminalHosted.has(params.sessionId)) {
 				const owned = `ACP session ${params.sessionId} is owned by its terminal host; delete it from that session instead.`;
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${owned}`, data: { code: "operation_prohibited", details: owned } } });
@@ -316,6 +343,8 @@ async function handle(msg: any) {
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${pending}`, data: { code: "cleanup_pending", details: pending } } });
 			}
 			sessions.delete(params.sessionId);
+			ephemeralSessions.delete(params.sessionId);
+			failedEphemeral.delete(params.sessionId);
 			persist();
 			if (agentDir) fs.rmSync(`${agentDir}/sessions/v2-fake/2026-10-21T00-00-00-000Z_${params.sessionId}.jsonl`, { force: true });
 			return reply({});
@@ -368,13 +397,56 @@ async function handle(msg: any) {
 						const entry = { id: steerId, text: listed || (hasImage ? "[Image]" : ""), mode: ahead ? "followUp" : "steer", label: ahead ? "Follow-up" : "Steer" } as const;
 						steers.set(sid, [...(steers.get(sid) ?? []), entry]);
 					}, 400);
-				const outcome = await new Promise<"consumed" | "removed" | "closed">(settle => queuedPrompts.set(sid, { steerId, blocks: params.prompt, settle }));
+				const outcome = await new Promise<"consumed" | "removed" | "failed" | "closed">(settle => queuedPrompts.set(sid, { steerId, blocks: params.prompt, settle }));
 				if (outcome === "removed") return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Prompt submission failed." } });
+				if (outcome === "failed")
+					return write({
+						jsonrpc: "2.0",
+						id,
+						error: {
+							code: -32603,
+							message: "Internal error: Prompt submission failed.",
+							data: { code: "prompt_failed", details: "Agent run failed after execution started.", phase: "post_start" },
+						},
+					});
 				if (outcome === "closed") return reply({ stopReason: "cancelled" });
 				update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `받은 블록: ${params.prompt.map((b: any) => b.type).join(",")}` } });
 				reply({ stopReason: "end_turn" });
 				update(sid, { sessionUpdate: "session_info_update", _meta: { gjcPhase: "idle", running: false } });
 				return;
+			}
+			if (texts.join(" ").startsWith("compacting")) {
+				// Like gjc 0.22.3 in a session a terminal hosts while that host compacts (measured 2026-12-03): the echo comes,
+				// the prompt is refused after 5s (50ms here) and never reaches the session file.
+				for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
+				await Bun.sleep(50);
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32603, message: "Internal error: Cannot submit work while compact is in progress.", data: { code: "busy", details: "Cannot submit work while compact is in progress." } },
+				});
+			}
+			if (texts.join(" ").startsWith("noauth")) {
+				// Like gjc 0.22.3 when the session's model preset has no usable credentials (seen 2026-12-04): refused at
+				// admission, nothing is echoed.
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32000, message: 'Authentication required: Model preset "claude-mythos" has no usable provider credentials.' },
+				});
+			}
+			if (texts.join(" ").startsWith("behind") || texts.join(" ").startsWith("died")) {
+				// Like gjc 0.22.3 when the prior run does not end within its 30s wait (measured 2026-12-03, a phone prompt
+				// sent as the terminal's session compacted): the echo comes, then "Prompt submission failed.". "died" stands
+				// for a turn that failed the same way after the agent had started answering.
+				for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
+				if (texts.join(" ").startsWith("died")) update(sid, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "시작" } });
+				await Bun.sleep(50);
+				return write({
+					jsonrpc: "2.0",
+					id,
+					error: { code: -32603, message: "Internal error: Prompt submission failed.", data: { code: "prompt_failed", details: "Prompt submission failed." } },
+				});
 			}
 			if (texts.join(" ").startsWith("preflight")) {
 				// Like gjc 0.19.3/0.20.0 in a session a terminal hosts, stopped before the prompt ran (measured 2026-11-08): the
@@ -383,9 +455,18 @@ async function handle(msg: any) {
 				await new Promise<void>(resolve => cancellable.set(sid, resolve));
 				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: "Internal error: Prompt preflight was cancelled before execution." } });
 			}
+			if (ephemeralSessions.has(sid) && (failedEphemeral.has(sid) || texts.join(" ").includes("__ephemeral_unrecoverable__"))) {
+				attached.delete(sid);
+				failedEphemeral.add(sid);
+				const detail = "ACP temporary session cannot be recovered after transport failure.";
+				return write({ jsonrpc: "2.0", id, error: { code: -32603, message: `Internal error: ${detail}`, data: { code: "ephemeral_session_unrecoverable", details: detail } } });
+			}
 			sessions.get(sid)?.push(texts.join("\n"));
-			persist();
-			saveTranscript(sid, sessionCwds.get(sid) ?? "/tmp");
+			if (!ephemeralSessions.has(sid)) {
+				persist();
+				saveTranscript(sid, sessionCwds.get(sid) ?? "/tmp");
+			}
+			if (texts.join(" ") === "crash_immediate") process.exit(3);
 			for (const block of params.prompt) update(sid, { sessionUpdate: "user_message_chunk", content: block });
 			if (texts.join(" ") === "crash") process.exit(3);
 			// "malformed" stands for a gjc that writes lines outside the protocol before its real reply.
@@ -471,6 +552,9 @@ async function handle(msg: any) {
 			if (params.query === "usage.get") {
 				// The first usage read finds the attachment gone, as after a session-host restart.
 				staleAttachments.add(params.sessionId);
+				if (process.env.FAKE_LATE_UPDATE_ON_STALE === "1") {
+					setTimeout(() => update(params.sessionId, { sessionUpdate: "session_info_update", _meta: { gjcPhase: "working", running: true } }), 25);
+				}
 				return reply({ type: "query_response", id: "q", ok: false, error: { code: "internal", message: "SDK session attachment is stale." } });
 			}
 			if (params.query === "queue.messages.list")
@@ -605,6 +689,33 @@ async function handle(msg: any) {
 						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
 					}
 					update(params.sessionId, { sessionUpdate: "tool_call_update", toolCallId: "terminal-tool", status: "completed" });
+					return reply({ accepted: true });
+				}
+				// "terminal says" stands for the TUI turn's own answer streaming while a phone prompt waits behind it.
+				if (text === "terminal says") {
+					update(params.sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: "터미널 턴의 답" } });
+					return reply({ accepted: true });
+				}
+				// "terminal drops it" stands for gjc failing the phone prompt queued behind the TUI turn (gjc 0.22.3: its 30s
+				// wait for the prior run ran out), "Prompt submission failed." whether or not the turn had taken it.
+				if (text === "terminal drops it") {
+					const waiting = queuedPrompts.get(params.sessionId);
+					if (waiting) {
+						queuedPrompts.delete(params.sessionId);
+						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
+						waiting.settle("removed");
+					}
+					return reply({ accepted: true });
+				}
+				// "terminal fails it" stands for gjc failing the phone prompt after its run started, marked as such (gjc 0.22.3,
+				// measured 2026-12-04: `phase: "post_start"`).
+				if (text === "terminal fails it") {
+					const waiting = queuedPrompts.get(params.sessionId);
+					if (waiting) {
+						queuedPrompts.delete(params.sessionId);
+						steers.set(params.sessionId, (steers.get(params.sessionId) ?? []).filter(s => s.id !== waiting.steerId));
+						waiting.settle("failed");
+					}
 					return reply({ accepted: true });
 				}
 				// "terminal esc" stands for the TUI's Esc on a run that carries the phone's prompt. Seen 2026-11-08 on pve3

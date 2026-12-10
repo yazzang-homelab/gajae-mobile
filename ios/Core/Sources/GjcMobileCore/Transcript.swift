@@ -74,6 +74,8 @@ public struct SessionTranscript: Equatable, Sendable {
     public private(set) var usage: JSONValue?
     /// `nil` until the bridge reports one (older bridges cannot switch it).
     public private(set) var permissionMode: PermissionMode?
+    /// True once an ephemeral session received an unrecoverable turn end or ACP exit.
+    public private(set) var ephemeralUnrecoverable = false
 
     private var toolIndex: [String: Int] = [:]
     private var counter = 0
@@ -96,6 +98,20 @@ public struct SessionTranscript: Equatable, Sendable {
     /// Marks a locally submitted turn as running until the bridge's turn-end arrives.
     public mutating func markRunning() {
         running = true
+    }
+
+    /// Syncs running state from `session.status` while an ephemeral chat is off-screen and unsubscribed.
+    public mutating func applyStatus(running: Bool) {
+        guard !ephemeralUnrecoverable else { return }
+        self.running = running
+        if !running { phase = "idle" }
+    }
+
+    /// Clears running state once an ephemeral session is confirmed unrecoverable (e.g. after bridge restart).
+    public mutating func markEphemeralUnrecoverable() {
+        running = false
+        phase = "idle"
+        ephemeralUnrecoverable = true
     }
 
     /// A phone-side status row (slash command results). Not part of the gjc history; a reset drops it.
@@ -164,6 +180,7 @@ public struct SessionTranscript: Equatable, Sendable {
             running = false
             phase = "idle"
             let reason = u["stopReason"]?.string ?? "end_turn"
+            if u["code"]?.string == "ephemeral_session_unrecoverable" { ephemeralUnrecoverable = true }
             if reason != "end_turn" { push(.turnEnded(stopReason: reason, error: u["error"]?.string)) }
             for index in toolIndex.values {
                 guard case var .tool(call) = items[index].kind, !call.isFinished else { continue }
@@ -180,7 +197,12 @@ public struct SessionTranscript: Equatable, Sendable {
             if let mode = u["mode"]?.string.flatMap(PermissionMode.init(rawValue:)) { permissionMode = mode }
         case "x_gjcm_agent_exit":
             running = false
-            push(.notice("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다."))
+            if u["ephemeralUnrecoverable"]?.bool == true {
+                ephemeralUnrecoverable = true
+                push(.notice("호스트의 gjc 프로세스가 종료되어 이 임시 세션은 복구할 수 없습니다."))
+            } else {
+                push(.notice("호스트의 gjc 프로세스가 종료됐습니다. 다음 요청 때 다시 시작합니다."))
+            }
         default:
             break
         }

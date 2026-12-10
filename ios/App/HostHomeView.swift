@@ -81,7 +81,11 @@ struct NewChatView: View {
     @State private var attachments: [PendingAttachment] = []
     @State private var showPhotos = false
     @State private var showFiles = false
+    @State private var ephemeral = false
     @FocusState private var focused: Bool
+
+    private var ephemeralSupported: Bool { connection.info?.supportsEphemeralSessions == true }
+    private var ephemeralKnownUnsupported: Bool { connection.status == .connected && connection.info != nil && !ephemeralSupported }
 
     private var savedDefaultLine: String {
         if let saved = connection.host.preferredCwd { return "저장된 기본값: \(saved)" }
@@ -109,6 +113,36 @@ struct NewChatView: View {
                     }
                     .buttonStyle(.plain).foregroundStyle(Palette.muted)
                     .accessibilityHint("작업 디렉터리 바꾸기")
+                    VStack(spacing: 6) {
+                        Button {
+                            if ephemeralSupported {
+                                ephemeral.toggle()
+                                error = nil
+                            } else if ephemeralKnownUnsupported {
+                                error = BridgeError.remote(code: -32020, message: "", reason: "ephemeral_unsupported").errorDescription
+                            }
+                        } label: {
+                            HStack(spacing: 6) {
+                                Image(systemName: ephemeral ? "checkmark.circle.fill" : "clock.badge.xmark")
+                                    .font(.caption)
+                                Text(ephemeral
+                                    ? "임시 채팅 · 기록 저장 안 함"
+                                    : (ephemeralKnownUnsupported ? "임시 채팅 (호스트 미지원)" : "임시 채팅"))
+                                    .font(.caption)
+                            }
+                            .foregroundStyle(ephemeral ? Palette.strawGold : Palette.muted)
+                            .padding(.horizontal, 12).padding(.vertical, 6)
+                            .card(stroke: ephemeral ? Palette.strawGold : Palette.shellLine)
+                        }
+                        .buttonStyle(.plain)
+                        .disabled(starting)
+                        if ephemeral {
+                            Text("이 대화의 gjc 세션 트랜스크립트를 저장하지 않습니다. 앱 재시작·연결 종료 시 복구할 수 없습니다.")
+                                .font(.caption2)
+                                .foregroundStyle(Palette.muted)
+                                .multilineTextAlignment(.center)
+                        }
+                    }
                     recentSessions
                 }
                 .frame(maxWidth: .infinity)
@@ -140,6 +174,8 @@ struct NewChatView: View {
             Text("호스트 PC에서 gjc가 실행될 절대 경로입니다(예: C:\\AI\\shared, /home/me/project). 「기본값으로 저장」하면 이 호스트의 새 채팅이 늘 이 경로에서 시작합니다.\n\n" + savedDefaultLine)
         }
         .onAppear { focused = true }
+        .onChange(of: ephemeralSupported) { _, ok in if !ok { ephemeral = false } }
+        .onChange(of: connection.host.hostId) { _, _ in ephemeral = false }
         .attachmentPickers(showPhotos: $showPhotos, showFiles: $showFiles) { attachments.append($0) } onError: { error = $0 }
     }
 
@@ -266,8 +302,9 @@ struct NewChatView: View {
             startedAt = nil
         }
         do {
-            let chat = try await connection.createSession(cwd: effectiveCwd.isEmpty ? nil : effectiveCwd)
+            let chat = try await connection.createSession(cwd: effectiveCwd.isEmpty ? nil : effectiveCwd, ephemeral: ephemeral)
             cwd = nil // a path picked for this chat does not carry over to the next one
+            ephemeral = false
             chat.draft = text
             chat.attachments = attachments
             draft = ""

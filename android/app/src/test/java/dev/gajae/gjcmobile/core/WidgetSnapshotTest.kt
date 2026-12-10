@@ -114,10 +114,58 @@ class WidgetSnapshotTest {
     }
 
     @Test
+    fun unnamedSessionsStoreEmptyLabelAndKeepLegacyJsonCompatible() {
+        val host = WidgetHost.observe(
+            null, "h", "맥북",
+            listOf(summary("blank", true, title = "   ", cwd = "/")),
+            listOf(ask("r1", "unlisted")),
+            t0,
+        )
+        assertEquals("", host.sessions.single { it.sessionId == "blank" }.label)
+        assertEquals("", host.sessions.single { it.sessionId == "unlisted" }.label)
+        val encoded = WidgetHost.encode(listOf(host))
+        assertEquals(listOf(host), WidgetHost.list(encoded))
+
+        // Legacy JSON missing "label" decodes to "" and renders the localized fallback; explicit labels stay intact.
+        val legacy = WidgetHost.list(
+            """[{"hostId":"h","name":"맥북","observedAt":"$t0","sessions":[""" +
+                """{"sessionId":"missing","cwd":"","running":true,"waiting":0,"endedAt":null},""" +
+                """{"sessionId":"kept","cwd":"/w/k","label":"기존 라벨","running":true,"waiting":0,"endedAt":null}]}]""",
+        )
+        val rows = WidgetState.present(legacy, t0).rows.associateBy { it.sessionId }
+        assertEquals("", rows.getValue("missing").label)
+        assertEquals("세션", rows.getValue("missing").displayLabel)
+        assertEquals("기존 라벨", rows.getValue("kept").displayLabel)
+    }
+
+    @Test
     fun ageText() {
         assertEquals("방금", WidgetState.age(t0, t0.plusSeconds(30)))
         assertEquals("59분 전", WidgetState.age(t0, min(59)))
         assertEquals("2시간 전", WidgetState.age(t0, min(150)))
         assertEquals("1일 전", WidgetState.age(t0, min(60 * 30)))
+    }
+
+    @Test
+    fun ephemeralSessionsAndPermissionsAreExcludedFromWidgetSnapshot() {
+        val ephPerm = PermissionRequest.from(
+            parseJson("""{"requestId":"ep1","sessionId":"eph-1","toolCall":{"title":"bash"},"options":[],"ephemeral":true}"""),
+        )!!
+        val normalPerm = ask("np1", "norm-1")
+        val host = WidgetHost.observe(
+            null,
+            "h",
+            "맥북",
+            listOf(
+                summary("norm-1", true, title = "일반 세션"),
+                SessionSummary("eph-1", "/tmp/secret", "임시 세션", null, running = true, ephemeral = true),
+            ),
+            listOf(normalPerm, ephPerm),
+            t0,
+        )
+        assertEquals(listOf("norm-1"), host.sessions.map { it.sessionId })
+        val encoded = WidgetHost.encode(listOf(host))
+        assertFalse(encoded.contains("eph-1"))
+        assertFalse(encoded.contains("임시 세션"))
     }
 }

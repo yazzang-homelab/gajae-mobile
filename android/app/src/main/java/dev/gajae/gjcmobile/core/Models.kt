@@ -6,12 +6,19 @@ import java.time.Instant
 
 // Bridge RPC payloads (bridge/src/server.ts `dispatch`), parsed leniently from JSON trees.
 
-data class HostInfo(val hostName: String, val defaultCwd: String, val bridgeVersion: String) {
+data class HostInfo(
+    val hostName: String,
+    val defaultCwd: String,
+    val bridgeVersion: String,
+    /** Whether the host's gjc ACP process advertised `_meta.gjc.ephemeralSessions === true` (#24). */
+    val ephemeralSessions: Boolean = false,
+) {
     companion object {
         fun from(json: JsonElement) = HostInfo(
             hostName = json["hostName"].str ?: "",
             defaultCwd = json["defaultCwd"].str ?: "",
             bridgeVersion = json["bridgeVersion"].str ?: "",
+            ephemeralSessions = json["ephemeralSessions"].bool ?: false,
         )
     }
 }
@@ -24,6 +31,7 @@ data class SessionSummary(
     val running: Boolean?,
     /** Bridge estimate of output tokens/s: live while running, the last turn's average when idle. */
     val tokensPerSecond: Double? = null,
+    val ephemeral: Boolean = false,
 ) {
     fun with(status: SessionStatus) = copy(running = status.running, tokensPerSecond = status.tokensPerSecond)
 
@@ -32,13 +40,14 @@ data class SessionSummary(
     companion object {
         fun from(json: JsonElement): SessionSummary? {
             return SessionSummary(
-            sessionId = json["sessionId"].str ?: return null,
-            cwd = json["cwd"].str ?: "",
-            title = json["title"].str,
-            updatedAt = json["updatedAt"].str,
-            running = json["running"].bool,
-            tokensPerSecond = json["tokensPerSecond"].double,
-        )
+                sessionId = json["sessionId"].str ?: return null,
+                cwd = json["cwd"].str ?: "",
+                title = json["title"].str,
+                updatedAt = json["updatedAt"].str,
+                running = json["running"].bool,
+                tokensPerSecond = json["tokensPerSecond"].double,
+                ephemeral = json["ephemeral"].bool ?: false,
+            )
         }
     }
 }
@@ -50,15 +59,19 @@ data class SessionStatus(
     val tokensPerSecond: Double?,
     /** gjc's waiting steers and follow-ups from whichever client queued them; `null` from a bridge that does not report them. */
     val queued: List<QueuedMessage>? = null,
+    val ephemeral: Boolean = false,
+    val unrecoverable: Boolean = false,
 ) {
     companion object {
         fun from(json: JsonElement): SessionStatus? {
             return SessionStatus(
-            sessionId = json["sessionId"].str ?: return null,
-            running = json["running"].bool ?: return null,
-            tokensPerSecond = json["tokensPerSecond"].double,
-            queued = json["queued"].array?.mapNotNull(QueuedMessage::from),
-        )
+                sessionId = json["sessionId"].str ?: return null,
+                running = json["running"].bool ?: return null,
+                tokensPerSecond = json["tokensPerSecond"].double,
+                queued = json["queued"].array?.mapNotNull(QueuedMessage::from),
+                ephemeral = json["ephemeral"].bool ?: false,
+                unrecoverable = json["unrecoverable"].bool ?: false,
+            )
         }
     }
 }
@@ -137,6 +150,7 @@ data class PermissionRequest(
     val sessionId: String,
     val toolCall: JsonElement,
     val options: List<PermissionOption>,
+    val ephemeral: Boolean = false,
 ) {
     val title: String get() = toolCall["title"].str ?: toolCall["toolName"].str ?: tr("도구 실행", "Run tool", "运行工具")
     val detail: String?
@@ -145,13 +159,14 @@ data class PermissionRequest(
     companion object {
         fun from(json: JsonElement): PermissionRequest? {
             return PermissionRequest(
-            requestId = json["requestId"].str ?: return null,
-            sessionId = json["sessionId"].str ?: return null,
-            toolCall = json["toolCall"] ?: JsonObject(emptyMap()),
-            options = json["options"].array.orEmpty().mapNotNull { o ->
-                PermissionOption(o["optionId"].str ?: return@mapNotNull null, o["name"].str ?: "", o["kind"].str ?: "")
-            },
-        )
+                requestId = json["requestId"].str ?: return null,
+                sessionId = json["sessionId"].str ?: return null,
+                toolCall = json["toolCall"] ?: JsonObject(emptyMap()),
+                options = json["options"].array.orEmpty().mapNotNull { o ->
+                    PermissionOption(o["optionId"].str ?: return@mapNotNull null, o["name"].str ?: "", o["kind"].str ?: "")
+                },
+                ephemeral = json["ephemeral"].bool ?: false,
+            )
         }
     }
 }
@@ -167,6 +182,7 @@ data class OpenSnapshot(
     val permissions: List<PermissionRequest>,
     /** Raw [PermissionMode] value; absent from bridges without `session.setPermissionMode`. */
     val permissionMode: String? = null,
+    val ephemeral: Boolean = false,
 ) {
     companion object {
         fun from(json: JsonElement): OpenSnapshot = OpenSnapshot(
@@ -182,6 +198,7 @@ data class OpenSnapshot(
             },
             permissions = json["permissions"].array.orEmpty().mapNotNull(PermissionRequest::from),
             permissionMode = json["permissionMode"].str,
+            ephemeral = json["ephemeral"].bool ?: false,
         )
     }
 }
@@ -227,7 +244,9 @@ sealed class BridgeEvent {
     data class Permission(val request: PermissionRequest) : BridgeEvent()
     data class PermissionResolved(val requestId: String, val sessionId: String) : BridgeEvent()
     data class Status(val status: SessionStatus) : BridgeEvent()
-    data class Disconnected(val reason: String) : BridgeEvent()
+    data class Disconnected(val cause: Throwable? = null) : BridgeEvent() {
+        val reason: String get() = cause?.message ?: cause?.toString() ?: "closed"
+    }
 
     companion object {
         fun parse(name: String, payload: JsonElement?): BridgeEvent? = when (name) {

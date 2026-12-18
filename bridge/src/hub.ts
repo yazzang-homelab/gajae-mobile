@@ -217,7 +217,7 @@ interface SessionState {
 	remoteAskSync?: { again: boolean };
 	/** The session host has no `ask.requests.list` (gjc 0.19.3 and older): asks stay answerable in the terminal only. */
 	remoteAsksUnsupported?: boolean;
-	/** Opened by this bridge in a tmux window, so gjc in the terminal hosts it (asks show only there). */
+	/** Opened by this bridge in a tmux window, so gjc in the terminal hosts it (its asks reach no ACP client). */
 	inTmux?: boolean;
 	/** That window's permission approval channel, which brings its tool approvals to the phones (see `#readChannel`). */
 	channel?: ApprovalChannel;
@@ -624,7 +624,9 @@ export class SessionHub {
 		if (existing?.unrecoverable) return;
 		const state = existing ?? this.#stateFor(params.sessionId);
 		if (this.#holdEcho(state, params.update)) return;
-		this.#append(state, state.inTmux ? terminalAsk(params.update) : params.update, state.quietReplay);
+		const update = state.inTmux ? terminalAsk(params.update) : params.update;
+		this.#append(state, update, state.quietReplay);
+		if (state.inTmux && !state.replaying) this.#trackTerminalAsk(state, update);
 		this.#lookForHandOver(state, params.update);
 		if (state.channel && !state.replaying) this.#watchChannel(state, params.update);
 	}
@@ -1051,7 +1053,8 @@ export class SessionHub {
 	 * Shows the phone the asks a turn typed in the TUI waits on, which gjc never sends over ACP (see host-asks.ts):
 	 * a pending `ask` in the transcript becomes a `tool_call` with the id gjc's own replay uses, and its
 	 * `toolResult` (the option picked in the terminal) settles it. Turns this bridge started stream their asks
-	 * over ACP and are skipped. `final` runs once the turn goes idle and fails asks left without an answer.
+	 * over ACP and are skipped (in a tmux window as a bare `tool_call`: see `#trackTerminalAsk`). `final` runs once
+	 * the turn goes idle and fails asks left without an answer.
 	 */
 	#sampleHostAsks(state: SessionState, final = false): void {
 		if (!state.loaded || state.ephemeral) return;
@@ -1085,6 +1088,24 @@ export class SessionHub {
 			this.#append(state, hostAskSettled(id, result));
 		}
 		if (state.hostAsks.size === 0) this.#dropRemoteAsks(state);
+	}
+
+	/**
+	 * Tracks an ask of a phone turn in a session the TUI hosts with the transcript's asks, so it gets the same answerable
+	 * card (`#syncRemoteAsks`). The transcript scan skips phone turns, whose asks used to come over ACP; but a TUI host
+	 * asks no ACP client: measured 2026-12-18 on lab (gjc 0.22.5, approval channel on), a phone turn's ask came only as
+	 * the bare `tool_call` `terminalAsk` marks, no `session/request_permission`, while `ask.requests.list` listed it within
+	 * 0.2s and `ask.answer` answered it and the turn went on. The ask's own `tool_call_update` ends it.
+	 */
+	#trackTerminalAsk(state: SessionState, update: any): void {
+		const id = update?.toolCallId;
+		if (typeof id !== "string") return;
+		if (update.sessionUpdate === "tool_call" && update._meta?.gjcm?.hostAsk === true) {
+			state.hostAsks.add(id);
+			return;
+		}
+		if (update.sessionUpdate !== "tool_call_update" || (update.status !== "completed" && update.status !== "failed")) return;
+		if (state.hostAsks.delete(id) && state.hostAsks.size === 0) this.#dropRemoteAsks(state);
 	}
 
 	/**

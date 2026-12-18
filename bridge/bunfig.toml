@@ -1,0 +1,4 @@
+[test]
+# Test clients use the ws package's WebSocket instead of Bun's built-in client (#161).
+# Bun reads this file from the working directory: run the tests from bridge/ (as CI does).
+preload = ["./test/websocket-preload.ts"]

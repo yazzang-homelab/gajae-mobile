@@ -1,0 +1,3 @@
+[test]
+# Test clients use the ws package's WebSocket instead of Bun's built-in client (#161).
+preload = ["./test/websocket-preload.ts"]

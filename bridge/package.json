@@ -21,7 +21,8 @@
   "devDependencies": {
     "@types/bun": "latest",
     "@types/qrcode": "^1.5.5",
-    "typescript": "^5.9.0"
+    "typescript": "^5.9.0",
+    "ws": "^8"
   },
   "repository": {
     "type": "git",

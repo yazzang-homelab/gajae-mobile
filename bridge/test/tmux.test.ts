@@ -257,6 +257,47 @@ describe.skipIf(!hasTmux)("new sessions as tmux windows (gm#58)", () => {
 		expect(text).toContain("터미널(gjc TUI)에서 답을 기다리는 질문입니다");
 	});
 
+	describe("an ask of the phone's own turn the host lists (ask.requests.list, gajae-code#7611)", () => {
+		const askRow = (sid: string, status: string) => (e: { ev: string; p: any }) =>
+			e.ev === "session.update" && e.p.sessionId === sid && e.p.update.toolCallId === "ask1" && e.p.update.status === status;
+
+		test("becomes a card whose pick answers it in the terminal, and the turn goes on", async () => {
+			const { client } = await tmuxBridge({ server: true, env: { FAKE_ASK_LIST: "q34" } });
+			const sid = (await client.request("session.new", {})).sessionId;
+			await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "ask me" }] });
+			const card = (await client.waitFor(e => e.ev === "permission.request" && e.p.sessionId === sid, 4000)).p;
+			// The free-text "Other" entry is left out, as for a TUI turn's ask; the card belongs to the ask row.
+			expect(card.options.map((o: any) => o.name)).toEqual(["사과", "배"]);
+			expect(card.toolCall).toMatchObject({ toolCallId: "ask1", toolName: "ask", title: "사과와 배 중 하나를 고르세요" });
+
+			await client.request("permission.respond", { requestId: card.requestId, optionId: "option:1" });
+			await client.waitFor(e => e.ev === "permission.resolved" && e.p.requestId === card.requestId, 3000);
+			const answered = await client.waitFor(askRow(sid, "completed"), 4000);
+			expect(answered.p.update.content[0].content.text).toBe("User selected: 배");
+			await client.waitFor(turnEnd(sid), 4000);
+			// Settled by its own update, not failed by the turn-end transcript scan (the host wrote no toolResult here).
+			expect(client.events.some(askRow(sid, "failed"))).toBe(false);
+			expect(await client.request("permission.list", {})).toEqual({ requests: [] });
+			expect(client.events.filter(e => e.ev === "permission.request")).toHaveLength(1);
+		}, 20_000);
+
+		test("an answer picked in the terminal takes the card down", async () => {
+			const { client } = await tmuxBridge({ server: true, env: { FAKE_ASK_LIST: "q34" } });
+			const sid = (await client.request("session.new", {})).sessionId;
+			await client.request("session.prompt", { sessionId: sid, prompt: [{ type: "text", text: "ask me" }] });
+			const card = (await client.waitFor(e => e.ev === "permission.request" && e.p.sessionId === sid, 4000)).p;
+
+			await client.request("sdk.control", { sessionId: sid, op: "turn.steer", input: { text: "terminal answer 사과" } });
+			await client.waitFor(e => e.ev === "permission.resolved" && e.p.requestId === card.requestId, 3000);
+			const answered = await client.waitFor(askRow(sid, "completed"), 4000);
+			expect(answered.p.update.content[0].content.text).toBe("User selected: 사과");
+			await client.waitFor(turnEnd(sid), 4000);
+			// Settled by its own update, not failed by the turn-end transcript scan (the host wrote no toolResult here).
+			expect(client.events.some(askRow(sid, "failed"))).toBe(false);
+			expect(await client.request("permission.list", {})).toEqual({ requests: [] });
+		}, 20_000);
+	});
+
 	test("removes the window and tells the phone why when gjc ends at once", async () => {
 		const { client, windows } = await tmuxBridge({ server: true, tui: "exit" });
 		const failed = await client.request("session.new", {}).catch((e: any) => e);

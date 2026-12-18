@@ -103,7 +103,8 @@ export function hostAskToolCall(ask: TranscriptAsk): Record<string, unknown> {
  * An `ask` of a turn the phone started in a session the TUI hosts (a tmux window, see tmux.ts). gjc puts the
  * question up in the terminal and sends the phone only a bare `tool_call` (measured on 0.19.3: no
  * `session/request_permission`, `workflow.gates.list` empty), so the phone gets the question, the options, and
- * where to answer. Other updates pass through unchanged.
+ * where to answer. A host that lists it in `ask.requests.list` also gets it a card on the phone (`SessionHub`'s
+ * `#trackTerminalAsk`). Other updates pass through unchanged.
  */
 export function terminalAsk(update: Record<string, unknown>): Record<string, unknown> {
 	// A finished ask replayed by session/load has its answer in the update that follows; leave it be.

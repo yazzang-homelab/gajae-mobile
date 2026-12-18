@@ -117,6 +117,8 @@ interface FakeAskRequest {
 }
 const remoteAsks = new Map<string, FakeAskRequest[]>();
 const askAnswers: { sessionId: string; id: string; answer: unknown }[] = [];
+// Asks of ACP turns waiting for their answer ("ask me" on a q34 host), by tool call id.
+const askWaiters = new Map<string, (answer: string) => void>();
 // Sessions with a turn typed in the TUI ("terminal turn" … "terminal done"), which no ACP prompt owns.
 const terminalTurns = new Set<string>();
 // ACP prompts that arrived during a terminal turn. Like gjc 0.19.3 (measured 2026-11-06 on pve3): such a prompt waits
@@ -492,7 +494,18 @@ async function handle(msg: any) {
 				// What gjc sends for an ask of an ACP turn in a session the TUI hosts: a bare tool_call, answered in the terminal.
 				const rawInput = { questions: [{ id: "fruit", question: "사과와 배 중 하나를 고르세요", options: [{ label: "사과" }, { label: "배" }], recommended: 0 }] };
 				update(sid, { sessionUpdate: "tool_call", toolCallId: "ask1", title: "과일 선택", kind: "other", status: "pending", rawInput });
-				update(sid, { sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed", content: [{ type: "content", content: { type: "text", text: "User selected: 배" } }] });
+				// A host with gajae-code#7611 (measured 2026-12-18 on lab, gjc 0.22.5) also lists it in ask.requests.list, and the
+				// turn waits for an answer from ask.answer or the terminal ("terminal answer <label>").
+				const answer =
+					process.env.FAKE_ASK_LIST === "q34"
+						? await new Promise<string>(resolve => {
+								const options = ["사과", "배", "Other (type your own)"];
+								const request = { id: "req-p1", toolCallId: "ask1", questionId: "q-fruit", question: rawInput.questions[0]!.question, options, interaction: "selector", transitionCount: 1, controls: [] };
+								remoteAsks.set(sid, [request]);
+								askWaiters.set("ask1", resolve);
+							})
+						: "배";
+				update(sid, { sessionUpdate: "tool_call_update", toolCallId: "ask1", status: "completed", content: [{ type: "content", content: { type: "text", text: `User selected: ${answer}` } }] });
 			}
 			if (texts.join(" ").includes("tool")) {
 				const toolCall = { toolCallId: "t1", title: "echo hi", kind: "execute", status: "pending", rawInput: { command: "echo hi" } };
@@ -639,7 +652,11 @@ async function handle(msg: any) {
 				}
 				askAnswers.push({ sessionId: params.sessionId, id: request.id, answer: params.input.answer });
 				remoteAsks.set(params.sessionId, [...asks.filter(r => r !== request), ...(request.next ? [request.next] : [])]);
-				if (!request.next) {
+				const waiter = request.next ? undefined : askWaiters.get(request.toolCallId);
+				if (waiter) {
+					askWaiters.delete(request.toolCallId);
+					waiter(String(params.input.answer?.value ?? params.input.answer?.controlId));
+				} else if (!request.next) {
 					const value = params.input.answer?.value ?? params.input.answer?.controlId;
 					const file = `${agentDir}/sessions/v2-fake/2026-10-26T00-00-00-000Z_${params.sessionId}.jsonl`;
 					fs.appendFileSync(
@@ -654,6 +671,16 @@ async function handle(msg: any) {
 				// "host ask <json>" stands for the TUI showing those ask requests (what ask.requests.list lists).
 				if (text.startsWith("host ask ")) {
 					remoteAsks.set(params.sessionId, JSON.parse(text.slice("host ask ".length)));
+					return reply({ accepted: true });
+				}
+				// "terminal answer <label>" stands for the user picking an option of the waiting ACP turn's ask in the TUI.
+				if (text.startsWith("terminal answer ")) {
+					const asks = remoteAsks.get(params.sessionId) ?? [];
+					for (const request of asks) {
+						askWaiters.get(request.toolCallId)?.(text.slice("terminal answer ".length));
+						askWaiters.delete(request.toolCallId);
+					}
+					remoteAsks.delete(params.sessionId);
 					return reply({ accepted: true });
 				}
 				// "terminal tool" stands for a bash call of the TUI turn that waits on the permission channel; "expire" lets
